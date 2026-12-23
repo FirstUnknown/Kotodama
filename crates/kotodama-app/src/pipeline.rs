@@ -1997,10 +1997,7 @@ fn format_project_csv(proj: &TranslationProject) -> String {
 }
 
 pub fn studio_export_project_csv(state: &AppState, path: &str) -> Value {
-    let projects = TranslationProject::list_projects(&state.paths.projects_dir);
-    let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, path)
-        .or_else(|| projects.first().map(|p| p.0.clone()))
-    else {
+    let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, path) else {
         return json!({ "ok": false, "error": "Проект перевода для этой игры ещё не создан." });
     };
     let Ok(proj) = TranslationProject::load(&proj_dir) else {
@@ -2177,9 +2174,7 @@ pub fn studio_get_project_strings(state: &AppState, path: &str) -> Value {
         })
         .collect();
 
-    let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, path)
-        .or_else(|| projects.first().map(|p| p.0.clone()))
-    else {
+    let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, path) else {
         return json!({
             "ok": false,
             "error": "Проект перевода для этой игры ещё не создан.",
@@ -2951,5 +2946,77 @@ mod tests {
         assert_eq!(map.get(&a).unwrap(), "Привет от Алисы");
         assert_eq!(map.get(&b).unwrap(), "Здравствуй от Боба");
         assert!(!map.contains_key(&c));
+    }
+
+    #[test]
+    fn project_progress_never_falls_back_to_another_games_project() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_project_scope_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let game_a = base.join("GameA");
+        let game_b = base.join("GameB");
+        fs::create_dir_all(&game_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        let paths = KotodamaPaths {
+            app_root: base.clone(),
+            data_dir: base.clone(),
+            cache_dir: base.join("cache"),
+            logs_dir: base.join("logs"),
+            models_dir: base.join("models"),
+            patches_dir: base.join("patches"),
+            projects_dir: base.join("projects"),
+            tools_dir: base.join("tools"),
+            resources_dir: base.join("resources"),
+        };
+        let state = AppState {
+            paths,
+            settings: std::sync::Mutex::new(Settings::default()),
+            active_styles: std::sync::Mutex::new(Vec::new()),
+            bypass_tm_read: std::sync::Mutex::new(false),
+            llm_client: crate::LlmClient::new(),
+            llama_server: Arc::new(tokio::sync::Mutex::new(None)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            live_overlay: Arc::new(crate::LiveOverlayController::new()),
+        };
+        let game_a_path = game_a.display().to_string();
+        let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game_a);
+        fs::create_dir_all(&proj_dir).unwrap();
+        TranslationProject {
+            game_dir: game_a_path.clone(),
+            game_name: "GameA".into(),
+            engine: "Ren'Py".into(),
+            mode: "local".into(),
+            entries: vec![ProjectEntry {
+                id: "1".into(),
+                source: "Hello".into(),
+                translation: "Привет".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "a.rpy".into(),
+                status: "ai".into(),
+                params_sig: "".into(),
+            }],
+            forced_glossary: HashMap::new(),
+            character_genders: HashMap::new(),
+        }
+        .save(&proj_dir)
+        .unwrap();
+
+        let own = studio_get_project_strings(&state, &game_a_path);
+        assert_eq!(own["ok"], true);
+        assert_eq!(own["counts"]["all"], 1);
+
+        let other_path = game_b.display().to_string();
+        let missing = studio_get_project_strings(&state, &other_path);
+        assert_eq!(missing["ok"], false);
+        assert!(missing.get("counts").is_none());
+        assert_eq!(studio_export_project_csv(&state, &other_path)["ok"], false);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
