@@ -286,38 +286,54 @@ impl SaveSentinel {
             now.second()
         );
         let zip_path = backup_dir.join(format!("saves_backup_{ts}.zip"));
-        let file = File::create(&zip_path)?;
-        let mut zip = ZipWriter::new(file);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let tmp_path = backup_dir.join(format!("saves_backup_{ts}.zip.tmp"));
+        let write_result = (|| -> Result<File> {
+            let file = File::create(&tmp_path)?;
+            let mut zip = ZipWriter::new(file);
+            let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        let mut buf = Vec::new();
-        let mut used_arcs: HashSet<String> = HashSet::new();
-        for f in &files {
-            let mut arc = match f.strip_prefix(game_dir) {
-                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-                Err(_) => {
-                    let parent_name = f.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("ext");
-                    let file_name = f.file_name().and_then(|s| s.to_str()).unwrap_or("save.dat");
-                    format!("appdata/{parent_name}/{file_name}")
-                }
-            };
-            if !used_arcs.insert(arc.clone()) {
-                let mut n = 2usize;
-                loop {
-                    let cand = format!("{n}_{arc}");
-                    if used_arcs.insert(cand.clone()) {
-                        arc = cand;
-                        break;
+            let mut buf = Vec::new();
+            let mut used_arcs: HashSet<String> = HashSet::new();
+            for f in &files {
+                let mut arc = match f.strip_prefix(game_dir) {
+                    Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                    Err(_) => {
+                        let parent_name = f.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("ext");
+                        let file_name = f.file_name().and_then(|s| s.to_str()).unwrap_or("save.dat");
+                        format!("appdata/{parent_name}/{file_name}")
                     }
-                    n += 1;
+                };
+                if !used_arcs.insert(arc.clone()) {
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{n}_{arc}");
+                        if used_arcs.insert(cand.clone()) {
+                            arc = cand;
+                            break;
+                        }
+                        n += 1;
+                    }
                 }
+                zip.start_file(arc, options)?;
+                buf.clear();
+                File::open(f)?.read_to_end(&mut buf)?;
+                zip.write_all(&buf)?;
             }
-            zip.start_file(arc, options)?;
-            buf.clear();
-            File::open(f)?.read_to_end(&mut buf)?;
-            zip.write_all(&buf)?;
+            Ok(zip.finish()?)
+        })();
+        let file = match write_result {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(error);
+            }
+        };
+        let _ = file.sync_all();
+        drop(file);
+        if let Err(error) = fs::rename(&tmp_path, &zip_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error.into());
         }
-        zip.finish()?;
 
         Self::prune_backups(&backup_dir, 10);
         Ok((files.len(), Some(zip_path)))
