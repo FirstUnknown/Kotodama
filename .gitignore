@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+
+# Local application data: projects, models, caches
+/KotodamaData/
+/backups/
+
+# Local builds, ports and backups
+/Kotodama.exe.*
+/Kotodama.exe
+/*.zip
+*.log
+
+# Local environment files
+.env
+.env.*
+

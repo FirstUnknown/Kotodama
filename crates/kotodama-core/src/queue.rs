@@ -1,0 +1,333 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use chrono::Local;
+use kotodama_engines::detect_game;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueItem {
+    pub path: String,
+    pub title: String,
+    pub engine: String,
+    pub mode: String,
+    #[serde(default)]
+    pub options: Value,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueueState {
+    #[serde(default)]
+    pub items: Vec<QueueItem>,
+    #[serde(default)]
+    pub shutdown_on_finish: bool,
+}
+
+pub struct QueueManager;
+
+impl QueueManager {
+    pub fn load(path: &Path) -> QueueState {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<QueueState>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(path: &Path, queue: &QueueState) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, serde_json::to_string_pretty(queue)?)?;
+        Ok(())
+    }
+
+    fn norm_key(path: &str) -> String {
+        path.trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    }
+
+    pub fn add(
+        queue_path: &Path,
+        game_path: &str,
+        mode: Option<&str>,
+        options: Option<Value>,
+    ) -> Result<(bool, QueueState)> {
+        let mut q = Self::load(queue_path);
+        let p = Path::new(game_path);
+        let det = detect_game(p);
+        let canonical_path = if det.ok && !det.path.is_empty() {
+            det.path.clone()
+        } else {
+            game_path.trim().to_string()
+        };
+        let target_key = Self::norm_key(&canonical_path);
+        if q.items.iter().any(|it| Self::norm_key(&it.path) == target_key) {
+            return Ok((false, q));
+        }
+        let opts = options.unwrap_or(Value::Object(Default::default()));
+        let resolved_mode = mode
+            .map(str::to_string)
+            .or_else(|| opts.get("mode").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "local".to_string());
+        let title = if !det.name.trim().is_empty() {
+            det.name.clone()
+        } else {
+            Path::new(&canonical_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Игра")
+                .to_string()
+        };
+
+        q.items.push(QueueItem {
+            path: canonical_path,
+            title,
+            engine: det.engine_short,
+            mode: resolved_mode,
+            options: opts,
+            status: "pending".into(),
+            error: None,
+        });
+        Self::save(queue_path, &q)?;
+        Ok((true, q))
+    }
+
+    pub fn update_status(queue_path: &Path, game_path: &str, status: &str, error: &str) -> Result<QueueState> {
+        let mut q = Self::load(queue_path);
+        let key = Self::norm_key(game_path);
+        if let Some(it) = q.items.iter_mut().find(|x| Self::norm_key(&x.path) == key) {
+            it.status = status.to_string();
+            it.error = if error.is_empty() {
+                None
+            } else {
+                Some(error.to_string())
+            };
+        }
+        Self::save(queue_path, &q)?;
+        Ok(q)
+    }
+
+    pub fn remove(queue_path: &Path, game_path: &str) -> Result<QueueState> {
+        let mut q = Self::load(queue_path);
+        let key = Self::norm_key(game_path);
+        q.items.retain(|it| Self::norm_key(&it.path) != key);
+        Self::save(queue_path, &q)?;
+        Ok(q)
+    }
+
+    pub fn clear(queue_path: &Path) -> Result<QueueState> {
+        let q = QueueState::default();
+        Self::save(queue_path, &q)?;
+        Ok(q)
+    }
+
+    pub fn set_shutdown(queue_path: &Path, enabled: bool) -> Result<QueueState> {
+        let mut q = Self::load(queue_path);
+        q.shutdown_on_finish = enabled;
+        Self::save(queue_path, &q)?;
+        Ok(q)
+    }
+}
+
+pub struct SaveSentinel;
+
+impl SaveSentinel {
+    const SAVE_DIRS: [&str; 10] = [
+        "save", "saves", "Save", "Saves", "Saved", "savedata", "SaveData", "AppData", "www/save", "game/saves",
+    ];
+    const SAVE_EXTS: [&str; 7] = [
+        "rpgsave", "sav", "save", "rxdata", "rvdata2", "rvdata", "dat",
+    ];
+
+    fn external_save_dirs(game_path: &Path) -> Vec<PathBuf> {
+        let mut tokens = HashSet::new();
+        for tok in [
+            game_path.file_name().and_then(|s| s.to_str()),
+            game_path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let low = tok.to_lowercase();
+            if low.len() >= 4 {
+                tokens.insert(low.clone());
+            }
+            let base = low.split(['-', '_']).next().unwrap_or("").trim();
+            if base.len() >= 4 {
+                tokens.insert(base.to_string());
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let p = PathBuf::from(appdata);
+            candidates.push(p.join("RenPy"));
+            candidates.push(p.join("Godot").join("app_userdata"));
+        }
+        if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(localappdata));
+        }
+        if let Ok(userprof) = std::env::var("USERPROFILE") {
+            candidates.push(PathBuf::from(userprof).join("AppData").join("LocalLow"));
+        }
+
+        let mut found = Vec::new();
+        for root in candidates {
+            if !root.is_dir() {
+                continue;
+            }
+            let is_locallow = root.file_name().and_then(|s| s.to_str()) == Some("LocalLow");
+            if let Ok(entries) = fs::read_dir(&root) {
+                for sub in entries.flatten() {
+                    let sub_path = sub.path();
+                    if !sub_path.is_dir() {
+                        continue;
+                    }
+                    let sname = sub.file_name().to_string_lossy().to_lowercase();
+                    if sname.len() >= 4 && tokens.iter().any(|t| sname.contains(t) || t.contains(&sname)) {
+                        found.push(sub_path);
+                    } else if is_locallow
+                        && let Ok(children) = fs::read_dir(&sub_path)
+                    {
+                        for ch in children.flatten() {
+                            let ch_path = ch.path();
+                            if ch_path.is_dir() {
+                                let cname = ch.file_name().to_string_lossy().to_lowercase();
+                                if cname.len() >= 4 && tokens.iter().any(|t| cname.contains(t) || t.contains(&cname)) {
+                                    found.push(ch_path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    pub fn find_save_files(game_path: &Path) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        let mut push_file = |p: PathBuf| {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let dedup_key = p.to_string_lossy().to_lowercase();
+            if p.is_file() && !fname.starts_with("saves_backup_") && seen.insert(dedup_key) {
+                out.push(p);
+            }
+        };
+
+        for rel in Self::SAVE_DIRS {
+            let full = game_path.join(rel);
+            if full.is_dir() {
+                for entry in WalkDir::new(&full).into_iter().flatten() {
+                    if entry.file_type().is_file() {
+                        push_file(entry.into_path());
+                    }
+                }
+            }
+        }
+
+        for entry in WalkDir::new(game_path).max_depth(2).into_iter().flatten() {
+            if entry.file_type().is_file()
+                && let Some(ext) = entry.path().extension().and_then(|e| e.to_str())
+                && Self::SAVE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+            {
+                push_file(entry.into_path());
+            }
+        }
+
+        for ext_dir in Self::external_save_dirs(game_path) {
+            for entry in WalkDir::new(ext_dir).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    let ext_ok = entry
+                        .path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| Self::SAVE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                        .unwrap_or(false);
+                    let name_low = entry.file_name().to_string_lossy().to_lowercase();
+                    if ext_ok || name_low.contains("save") || name_low.contains("persistent") {
+                        push_file(entry.into_path());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn backup_saves(game_dir: &Path) -> Result<(usize, Option<PathBuf>)> {
+        let files = Self::find_save_files(game_dir);
+        if files.is_empty() {
+            return Ok((0, None));
+        }
+        let backup_dir = game_dir.join("Kotodama_Saves_Backup");
+        fs::create_dir_all(&backup_dir)?;
+        let ts = Local::now().format("%Y%m%d_%H%M%S");
+        let zip_path = backup_dir.join(format!("saves_backup_{ts}.zip"));
+        let file = File::create(&zip_path)?;
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut buf = Vec::new();
+        let mut used_arcs: HashSet<String> = HashSet::new();
+        for f in &files {
+            let mut arc = match f.strip_prefix(game_dir) {
+                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                Err(_) => {
+                    let parent_name = f.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("ext");
+                    let file_name = f.file_name().and_then(|s| s.to_str()).unwrap_or("save.dat");
+                    format!("appdata/{parent_name}/{file_name}")
+                }
+            };
+            if !used_arcs.insert(arc.clone()) {
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{n}_{arc}");
+                    if used_arcs.insert(cand.clone()) {
+                        arc = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            zip.start_file(arc, options)?;
+            buf.clear();
+            File::open(f)?.read_to_end(&mut buf)?;
+            zip.write_all(&buf)?;
+        }
+        zip.finish()?;
+
+        Self::prune_backups(&backup_dir, 10);
+        Ok((files.len(), Some(zip_path)))
+    }
+
+    fn prune_backups(backup_dir: &Path, max_keep: usize) {
+        let mut zips: Vec<_> = fs::read_dir(backup_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("saves_backup_"))
+            .collect();
+        if zips.len() <= max_keep {
+            return;
+        }
+        zips.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+        for old in &zips[..zips.len() - max_keep] {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+}

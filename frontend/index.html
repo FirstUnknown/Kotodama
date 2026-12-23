@@ -1,0 +1,1800 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Kotodama (言霊) — AI Game Localization Engine by First_Unknown</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="quiet.css">
+</head>
+<body>
+<div class="app">
+  <!-- ============ LEFT RAIL NAVIGATION (KOTODAMA STUDIO) ============ -->
+  <aside class="studio-rail">
+    <div class="studio-rail-logo" id="studioRailLogo" title="Kotodama (言霊) by First_Unknown">
+      <span class="rail-logo-kanji">言</span>
+      <span class="rail-logo-word" aria-hidden="true">Kotodama</span>
+    </div>
+
+    <nav class="studio-rail-nav">
+      <div class="rail-cap">Работа</div>
+      <button class="nav-item studio-rail-item active" data-page="main" title="Русификация">
+        <img src="icons/rail_main.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Русификация</span>
+      </button>
+      <button class="nav-item studio-rail-item" data-page="editor" title="Редактор строк">
+        <img src="icons/rail_editor.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Редактор строк</span>
+      </button>
+      <button class="nav-item studio-rail-item" data-page="games" title="Мои игры">
+        <img src="icons/rail_games.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Мои игры</span>
+      </button>
+      <button class="nav-item studio-rail-item" data-page="queue" title="Очередь задач">
+        <img src="icons/rail_queue.png" class="rail-icon" alt="">
+        <span class="nav-dot hidden" id="navQueueDot"></span>
+        <span class="rail-tooltip">Очередь задач</span>
+      </button>
+      <div class="rail-cap">Данные</div>
+      <button class="nav-item studio-rail-item" data-page="glossary" title="Глоссарий терминов и имён">
+        <img src="icons/rail_glossary.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Глоссарий</span>
+      </button>
+      <button class="nav-item studio-rail-item" data-page="fonts" title="Шрифты и рендерер">
+        <img src="icons/rail_fonts.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Шрифты</span>
+      </button>
+      <button class="nav-item studio-rail-item" data-page="live" title="Живой перевод (Screen OCR)">
+        <img src="icons/rail_live.png" class="rail-icon" alt="">
+        <span class="nav-dot hidden" id="navLiveDot"></span>
+        <span class="rail-tooltip">Живой перевод</span>
+      </button>
+      <div class="rail-cap">Система</div>
+      <button class="nav-item studio-rail-item" data-page="models" title="Нейросети и модели">
+        <img src="icons/rail_models.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Модели</span>
+      </button>
+      <button class="nav-item studio-rail-item" data-page="settings" title="Настройки">
+        <img src="icons/rail_settings.png" class="rail-icon" alt="">
+        <span class="rail-tooltip">Настройки</span>
+      </button>
+    </nav>
+
+    <div class="studio-rail-bottom">
+      <!-- Маскот Чиби-лисичка Архивариус Кицу (Companion in rail) -->
+      <div class="kitsu-companion" id="kitsuMascotCard" title="Архивариус Кицу-тян (нажмите для совета)">
+        <div class="kitsu-avatar">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="100%" height="100%">
+            <defs>
+              <linearGradient id="foxGrad2" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#ff8c42"/>
+                <stop offset="100%" stop-color="#f25f22"/>
+              </linearGradient>
+              <linearGradient id="foxWhite2" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#ffffff"/>
+                <stop offset="100%" stop-color="#f0e6df"/>
+              </linearGradient>
+              <linearGradient id="magicGlow2" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#8b5cf6"/>
+                <stop offset="100%" stop-color="#ec4899"/>
+              </linearGradient>
+            </defs>
+            <path d="M 75 75 C 95 65 118 45 110 25 C 102 8 82 15 72 32 C 65 42 68 60 75 75 Z" fill="url(#foxGrad2)"/>
+            <path d="M 110 25 C 104 12 90 15 80 26 C 92 18 106 18 110 25 Z" fill="url(#foxWhite2)"/>
+            <path d="M 28 45 C 15 22 18 5 35 15 C 44 22 46 38 43 48 Z" fill="url(#foxGrad2)"/>
+            <path d="M 29 40 C 22 25 24 14 34 21 C 39 25 41 35 39 42 Z" fill="#ffb4a2"/>
+            <path d="M 92 45 C 105 22 102 5 85 15 C 76 22 74 38 77 48 Z" fill="url(#foxGrad2)"/>
+            <path d="M 91 40 C 98 25 96 14 86 21 C 81 25 79 35 81 42 Z" fill="#ffb4a2"/>
+            <ellipse cx="60" cy="58" rx="36" ry="30" fill="url(#foxGrad2)"/>
+            <path d="M 24 62 C 16 65 18 72 26 73 C 20 76 24 82 32 80 C 28 85 35 86 42 83 Z" fill="url(#foxGrad2)"/>
+            <path d="M 96 62 C 104 65 102 72 94 73 C 100 76 96 82 88 80 C 92 85 85 86 78 83 Z" fill="url(#foxGrad2)"/>
+            <path d="M 38 62 C 30 72 36 84 60 85 C 84 84 90 72 82 62 C 75 60 68 64 60 65 C 52 64 45 60 38 62 Z" fill="url(#foxWhite2)"/>
+            <ellipse cx="60" cy="68" rx="3.5" ry="2.5" fill="#3b2d28"/>
+            <path d="M 56 72 Q 60 74 60 72 Q 60 74 64 72" fill="none" stroke="#3b2d28" stroke-width="1.8" stroke-linecap="round"/>
+            <ellipse cx="36" cy="69" rx="5" ry="3" fill="#ff708f" opacity="0.5"/>
+            <ellipse cx="84" cy="69" rx="5" ry="3" fill="#ff708f" opacity="0.5"/>
+            <ellipse cx="44" cy="55" rx="6.5" ry="8.5" fill="#2d1e2f"/>
+            <ellipse cx="76" cy="55" rx="6.5" ry="8.5" fill="#2d1e2f"/>
+            <circle cx="42" cy="52" r="3" fill="#ffffff"/>
+            <circle cx="74" cy="52" r="3" fill="#ffffff"/>
+            <circle cx="45" cy="55" r="1" fill="#a78bfa"/>
+            <circle cx="77" cy="55" r="1" fill="#a78bfa"/>
+            <circle cx="44" cy="55" r="10.5" fill="none" stroke="#ffd166" stroke-width="2"/>
+            <circle cx="76" cy="55" r="10.5" fill="none" stroke="#ffd166" stroke-width="2"/>
+            <path d="M 54.5 55 L 65.5 55" stroke="#ffd166" stroke-width="2"/>
+            <path d="M 42 84 C 48 94 72 94 78 84 C 84 92 88 108 86 112 L 34 112 C 32 108 36 92 42 84 Z" fill="#4f46e5"/>
+            <circle cx="60" cy="90" r="4" fill="#fbbf24"/>
+            <rect x="36" y="94" width="48" height="22" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+            <path d="M 42 100 L 78 100 M 42 105 L 72 105" stroke="#92400e" stroke-width="1.2" stroke-linecap="round" opacity="0.7"/>
+            <ellipse cx="38" cy="100" rx="4" ry="5" fill="url(#foxWhite2)"/>
+            <ellipse cx="82" cy="100" rx="4" ry="5" fill="url(#foxWhite2)"/>
+          </svg>
+        </div>
+        <div class="kitsu-companion-body" style="display:none;">
+          <div class="kitsu-companion-head">
+            <span class="kitsu-name">Кицу-тян</span>
+            <span class="kitsu-tag">狐 記録係</span>
+            <span class="kitsu-dot"></span>
+          </div>
+          <div class="kitsu-bubble-text" id="kitsuBubble">Готова к переводу! Выберите игру в списке.</div>
+        </div>
+        <!-- Всплывающий интерактивный диалог с полным текстом совета -->
+        <div class="kitsu-balloon hidden" id="kitsuBalloon">
+          <div class="kitsu-balloon-arrow"></div>
+          <div class="kitsu-balloon-head">
+            <span class="kitsu-balloon-title">🦊 Совет от Кицу-тян // 記録係</span>
+            <button class="kitsu-balloon-close" id="kitsuBalloonClose" title="Закрыть">✕</button>
+          </div>
+          <div class="kitsu-balloon-msg" id="kitsuBalloonText">Готова к переводу! Выберите игру в списке.</div>
+          <div class="kitsu-balloon-foot">
+            <button class="btn ghost sm" id="kitsuBalloonNext">↻ Ещё совет</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ============ WORKSPACE AREA ============ -->
+  <div class="studio-workspace">
+    <!-- Slim Studio Topbar: Breadcrumbs + Live Telemetry -->
+    <header class="studio-topbar">
+      <div class="studio-breadcrumbs">
+        <span class="studio-crumb-brand">Kotodama <span class="brand-kanji">言霊</span></span>
+        <span class="studio-crumb-sep">/</span>
+        <span class="studio-crumb-dim" id="topbarCrumbSection">Русификация</span>
+        <span class="studio-crumb-sep">/</span>
+        <span class="studio-crumb-cur" id="topbarCrumbGame">Выберите игру</span>
+      </div>
+
+      <div class="studio-top-actions">
+        <!-- Live CUDA GPU Telemetry Pill -->
+        <div class="telemetry-chip" id="topbarGpuChip" title="Аппаратное ускорение нейросети">
+          <span class="pulse-dot"></span>
+          <span class="mono" id="topbarGpuText">CUDA 13.5 • RTX 4080 (16 GB)</span>
+        </div>
+
+        <!-- Quick Search / Command Button -->
+        <button type="button" class="studio-search-btn" id="studioSearchBtn" title="Быстрый поиск по библиотеке игр (Ctrl+K)">
+          <span class="i" data-icon="search"></span>
+          <span class="studio-search-hint">Поиск игры...</span>
+          <span class="kbd-shortcut">Ctrl+K</span>
+        </button>
+
+        <!-- Version Badge -->
+        <div class="brand-badge-line" style="margin-left: 4px;">
+          <span class="brand-tag">STUDIO</span>
+          <span class="brand-ver">v<span id="ver">5.0</span></span>
+        </div>
+      </div>
+    </header>
+
+  <main class="content">
+    <!-- ============ главная ============ -->
+    <section class="page active" id="page-main">
+      <div class="quiet-main">
+        <header class="quiet-main-head">
+          <div>
+            <div class="page-head-jp">WORKSPACE // РУСИФИКАЦИЯ</div>
+            <h1>Русификация</h1>
+            <p>Главное — состояние проекта и следующий шаг. Стили собраны по смыслу, а редкие инструменты — в «Подготовка и экспорт».</p>
+          </div>
+          <div class="quiet-main-head-side">
+            <span class="chip info" id="quietHeaderPct">—</span>
+          </div>
+        </header>
+        <div class="studio-content">
+        <!-- Левая панель настроек и запуска (380px) -->
+        <div class="studio-pane-left">
+          <!-- 1. Активная игра -->
+          <div class="studio-card" id="studioGameCard">
+            <div class="studio-card-head">
+              <span class="studio-card-title">Активная игра</span>
+              <span class="studio-card-badge" id="studioGameStatus">Не выбрана</span>
+            </div>
+            
+            <div class="game-empty" id="gameEmpty">
+              <span class="i big" data-icon="folder"></span>
+              <div class="grow">
+                <b>Выберите игру</b>
+                <span class="muted small">Корень папки с .exe игры</span>
+              </div>
+              <div class="row gap-s">
+                <button type="button" class="btn ghost sm" id="pickFromLib"><span class="i" data-icon="gamepad"></span>Библиотека</button>
+                <button type="button" class="btn sm" id="pickGame"><span class="i" data-icon="folder-open"></span>Обзор…</button>
+              </div>
+            </div>
+
+            <div class="game-preview-card hidden" id="gameInfo">
+                <div class="game-icon-box" id="gameIconBox">—</div>
+              <div class="game-details grow">
+                <h3 id="gameName">Voreocracy (v0.40)</h3>
+                <p id="gameStatsLine">3 520 строк • 27.7k слов • 24 файла</p>
+                <div class="chips" id="gameChips" style="margin-top: 4px;"></div>
+                <div class="quiet-game-progress hidden" id="gameCardProgress">
+                  <div class="gcp-head"><span>Прогресс проекта</span><b id="gameCardPct">—</b></div>
+                  <div class="gcp-track"><span id="gameCardFill"></span></div>
+                  <div class="gcp-caption" id="gameCardCaption"></div>
+                </div>
+              </div>
+              <div class="col gap-xs">
+                <button type="button" class="icon-btn sm" id="changeGame" title="Сменить папку игры"><span class="i" data-icon="folder-open"></span></button>
+                <button type="button" class="icon-btn sm" id="changeFromLib" title="Выбрать из библиотеки"><span class="i" data-icon="gamepad"></span></button>
+              </div>
+            </div>
+            <div class="game-path hidden" id="gamePath" style="display:none !important;"></div>
+            <div class="notes hidden" id="gameNotes" style="display:none !important;"></div>
+          </div>
+
+          <!-- 2. Модель перевода -->
+          <div class="studio-card" id="studioModelCard">
+            <div class="studio-card-head">
+              <span class="studio-card-title">Модель перевода</span>
+              <span class="studio-card-badge accent" id="studioModelBadge">CUDA</span>
+            </div>
+
+            <div class="modes-compact">
+              <button type="button" class="mode-mini active" data-mode="local" title="Локальная нейросеть GGUF на вашей видеокарте или CPU">Нейросеть ПК</button>
+              <button type="button" class="mode-mini" data-mode="cloud" title="Облачные LLM через API (Gemini, DeepSeek, OpenAI, Claude)">Облако API</button>
+              <button type="button" class="mode-mini" data-mode="machine" title="Быстрый офлайн-перевод OPUS-MT без нейросети">Машинный</button>
+            </div>
+
+            <div class="model-select-box" id="studioModelSelectBox" role="button" tabindex="0" aria-expanded="false" aria-controls="studioPresetsDropdown" title="Нажмите для выбора модели, ключа или параметров">
+              <div class="grow">
+                <div class="model-name" id="studioModelName">Qwen 2.5 14B Q5 (Abliterated)</div>
+                <div class="model-sub" id="studioModelSub">Без цензуры • 11.5 ГБ VRAM • FlashAttention</div>
+              </div>
+              <span class="model-select-arrow" id="studioModelArrow">▼</span>
+            </div>
+
+            <!-- Раскрывающийся список пресетов и настроек выбранного режима -->
+            <div class="studio-presets-dropdown hidden" id="studioPresetsDropdown">
+
+              <!-- Локальная нейросеть (GGUF) -->
+              <div id="panel-local" class="studio-mode-panel">
+                <div class="hw small" id="hwLine"><span class="i" data-icon="cpu"></span><span id="hwText">Определение железа…</span></div>
+                <div class="presets" id="presets"></div>
+                <div class="dl hidden" id="localProgress">
+                  <div class="bar"><div class="bar-fill"></div></div>
+                  <div class="dl-text muted small"></div>
+                  <div class="dl-notes muted small"></div>
+                </div>
+                <div id="localFail" class="hidden"></div>
+                <div class="row gap-s between" style="margin-top: 8px;">
+                  <label class="switch"><input type="checkbox" id="useGpu" checked role="switch" aria-label="Использовать видеокарту (CUDA)"><span></span>Использовать видеокарту (CUDA)</label>
+                  <a href="#" class="link small" id="localImport" title="Подключить скачанный вручную .gguf файл">Свой GGUF…</a>
+                </div>
+              </div>
+
+              <!-- Облачный API -->
+              <div id="panel-cloud" class="studio-mode-panel hidden">
+                <div class="providers" id="providers"></div>
+                <div class="row between gap-s" style="align-items: center;">
+                  <p class="muted small" id="providerNote" style="margin: 0; font-size: 11px; line-height: 1.35;"></p>
+                  <a href="#" class="link small" id="keyLink" style="white-space: nowrap; font-size: 11px;">где взять ключ</a>
+                </div>
+                <div class="cloud-field">
+                  <label class="muted small" for="cloudKey">API-ключ</label>
+                  <div class="row gap-s">
+                    <input type="password" id="cloudKey" class="cloud-input grow" placeholder="вставьте ключ" spellcheck="false" autocomplete="off">
+                    <button type="button" class="icon-btn sm" id="toggleKey" title="Показать/скрыть ключ"><span class="i" data-icon="eye"></span></button>
+                  </div>
+                  <label class="row gap-s small muted" style="cursor: pointer; margin-top: 2px;">
+                    <input type="checkbox" id="rememberKey" checked> Запомнить ключ на этом ПК
+                  </label>
+                </div>
+                <div class="cloud-field">
+                  <label class="muted small" for="cloudModel">Модель</label>
+                  <div class="row gap-s">
+                    <input type="text" id="cloudModel" class="cloud-input grow" list="modelList" placeholder="например, gemini-flash-latest" spellcheck="false">
+                    <button type="button" class="btn ghost sm" id="refreshModels" title="Загрузить список моделей провайдера"><span class="i" data-icon="refresh"></span></button>
+                  </div>
+                  <datalist id="modelList"></datalist>
+                  <div class="model-pick hidden" id="modelPick"></div>
+                  <span class="muted small" id="modelHint" style="font-size: 10.5px;">Нажмите ⟳, чтобы загрузить список моделей провайдера.</span>
+                </div>
+                <div class="cloud-field">
+                  <label class="muted small" for="cloudUrl">Endpoint URL</label>
+                  <input type="text" id="cloudUrl" class="cloud-input" placeholder="https://api.../v1" spellcheck="false">
+                </div>
+                <div class="row gap-s" style="align-items: center; margin-top: 4px;">
+                  <button type="button" class="btn sm" id="testCloud"><span class="i" data-icon="zap"></span>Проверить связь</button>
+                  <span class="test-result small muted grow" id="testResult"></span>
+                </div>
+              </div>
+
+              <!-- Машинный перевод (OPUS-MT) -->
+              <div id="panel-machine" class="studio-mode-panel hidden">
+                <div class="status-row" style="margin-bottom: 6px;">
+                  <span class="dot" id="mtDot"></span>
+                  <b id="mtTitle" style="font-size: 13px;">Машинный перевод OPUS-MT (EN → RU)</b>
+                </div>
+                <div class="muted small" id="mtText" style="line-height: 1.4;">Офлайн-перевод на процессоре без видеокарты и интернета.</div>
+                <div class="dl hidden" id="mtProgress" style="margin-top: 8px;">
+                  <div class="bar"><div class="bar-fill"></div></div>
+                  <div class="dl-text muted small"></div>
+                  <div class="dl-notes muted small"></div>
+                </div>
+                <button type="button" class="btn sm primary" id="mtDownload" style="margin-top: 8px;"><span class="i" data-icon="download"></span>Скачать модель (~165 МБ)</button>
+              </div>
+            </div>
+
+            <!-- Скрытые переключатели режима для совместимости со старыми обработчиками -->
+            <div style="display:none !important;">
+              <div class="modes">
+                <button class="mode" data-mode="machine"></button>
+                <button class="mode" data-mode="local"></button>
+                <button class="mode" data-mode="cloud"></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Стилистические правила и жанровые стили -->
+          <div class="studio-card" id="studioStyleCard">
+            <div class="studio-card-head">
+              <span class="studio-card-title">Стилистика и правила</span>
+              <span class="muted small">6 правил</span>
+            </div>
+            <div class="style-group-label">Тон</div>
+            <div class="studio-toggles studio-toggles-grid quiet-style-grid">
+              <div class="studio-toggle-row" title="Перевод эротики, хентая, бранных и интимных сцен без фильтрации и цензуры">
+                <span class="toggle-label-with-icon"><span>Без цензуры 18+</span></span>
+                <div class="pill-switch active" id="switchUncensored" data-stylename="uncensored" role="switch" tabindex="0" aria-checked="true" aria-label="Без цензуры 18+"></div>
+              </div>
+              <div class="studio-toggle-row" title="Богатый книжный словарный запас, художественная образность и выразительность речи">
+                <span class="toggle-label-with-icon"><span>Литературный</span></span>
+                <div class="pill-switch" id="switchLiterary" data-stylename="literary" role="switch" tabindex="0" aria-checked="false" aria-label="Литературный стиль"></div>
+              </div>
+            </div>
+            <div class="style-group-label">Мир</div>
+            <div class="studio-toggles studio-toggles-grid quiet-style-grid">
+              <div class="studio-toggle-row" title="Сохранение японских суффиксов обращения (-тян, -сан, -кун, -сама) и эмоциональных междометий">
+                <span class="toggle-label-with-icon"><span>Аниме (-тян/-кун)</span></span>
+                <div class="pill-switch" id="switchAnime" data-stylename="anime" role="switch" tabindex="0" aria-checked="false" aria-label="Аниме-стиль"></div>
+              </div>
+              <div class="studio-toggle-row" title="Средневековый атмосферный слог, фэнтези-термины, названия артефактов и магии">
+                <span class="toggle-label-with-icon"><span>Фэнтези и RPG</span></span>
+                <div class="pill-switch" id="switchRpg" data-stylename="rpg" role="switch" tabindex="0" aria-checked="false" aria-label="Фэнтези и RPG"></div>
+              </div>
+            </div>
+            <div class="style-group-label">Правила</div>
+            <div class="studio-toggles studio-toggles-grid quiet-style-grid">
+              <div class="studio-toggle-row" title="Учёт пола говорящего персонажа (он сказал / она сказала) на основе контекста">
+                <span class="toggle-label-with-icon"><span>Учёт полов</span></span>
+                <div class="pill-switch active" id="switchGender" data-stylename="gender" role="switch" tabindex="0" aria-checked="true" aria-label="Учёт полов"></div>
+              </div>
+              <div class="studio-toggle-row" title="Автоматическая замена шрифтов игры на кириллические PT Sans">
+                <span class="toggle-label-with-icon"><span>Шрифт PT Sans</span></span>
+                <div class="pill-switch active" id="switchFontFix" data-stylename="font" role="switch" tabindex="0" aria-checked="true" aria-label="Шрифт PT Sans"></div>
+              </div>
+            </div>
+            <details class="style-more">
+              <summary>Ещё стили: Sci-Fi и исторический</summary>
+              <div class="studio-toggles studio-toggles-grid quiet-style-grid">
+                <div class="studio-toggle-row" title="Футуристическая терминология, хакерский сленг, лаконичный тон ИИ и терминалов">
+                  <span class="toggle-label-with-icon"><span>Sci-Fi / Кибер</span></span>
+                  <div class="pill-switch" id="switchScifi" data-stylename="scifi" role="switch" tabindex="0" aria-checked="false" aria-label="Sci-Fi / Кибер"></div>
+                </div>
+                <div class="studio-toggle-row" title="Стилизация под старину, архаичная лексика, вежливые обращения эпохи">
+                  <span class="toggle-label-with-icon"><span>Исторический</span></span>
+                  <div class="pill-switch" id="switchHistorical" data-stylename="historical" role="switch" tabindex="0" aria-checked="false" aria-label="Исторический стиль"></div>
+                </div>
+              </div>
+              <div class="studio-rating-bar">
+                <span class="studio-rating-label">Ценз:</span>
+                <div id="ageRatingPills" class="rating-pills-row">
+                  <button type="button" class="rating-pill" data-rating="18+" title="Без ограничений: сохраняются брань, эротика и жёсткие сцены">18+</button>
+                  <button type="button" class="rating-pill" data-rating="16+" title="Умеренный тон: смягчённая лексика">16+</button>
+                  <button type="button" class="rating-pill" data-rating="12+" title="Цензура 12+: без грубой лексики и откровенных сцен">12+</button>
+                </div>
+              </div>
+            </details>
+
+            <!-- Скрытый контейнер для совместимости со старым initStylePresets -->
+            <div id="styleTags" style="display:none !important;"></div>
+          </div>
+
+          <!-- 4. Инструменты Kotodama -->
+          <details class="studio-card studio-tools-card quiet-tools-details">
+            <summary class="studio-card-head">
+              <span class="studio-card-title">Подготовка и экспорт</span>
+              <span class="muted small">6 инструментов</span>
+            </summary>
+            <div class="studio-tools-grid">
+              <button type="button" class="studio-tool-btn" id="quickLoreScanBtn" title="Сканировать имена персонажей, спикеров и титулы">
+                <img src="icons/tool_lore.png" class="studio-tool-icon" alt=""><span>Скан лора</span>
+              </button>
+              <button type="button" class="studio-tool-btn" id="previewBtn" title="Перевести 20 строк из разных мест игры для оценки качества">
+                <img src="icons/tool_trial.png" class="studio-tool-icon" alt=""><span>Пробный перевод</span>
+              </button>
+              <button type="button" class="studio-tool-btn" id="quickExportPatchBtn" title="Собрать автономный ZIP-патч с установщиком">
+                <img src="icons/tool_zip.png" class="studio-tool-icon" alt=""><span>Экспорт ZIP</span>
+              </button>
+              <button type="button" class="studio-tool-btn" id="quickImageLocalizerBtn" title="Локализовать графические кнопки меню на русский язык">
+                <img src="icons/tool_graphics.png" class="studio-tool-icon" alt=""><span>Графика UI</span>
+              </button>
+              <button type="button" class="studio-tool-btn" id="quickUrmBtn" title="Установить чит-мод URM">
+                <img src="icons/tool_urm.png" class="studio-tool-icon" alt=""><span>Чит URM</span>
+              </button>
+              <button type="button" class="studio-tool-btn danger" id="restoreBtn" title="Вернуть игре оригинальные файлы">
+                <img src="icons/tool_restore.png" class="studio-tool-icon" alt=""><span>Откатить</span>
+              </button>
+            </div>
+            <!-- Скрытые кнопки -->
+            <div style="display:none !important;">
+              <button id="exportBtn"></button>
+              <button id="retranslateBtn"></button>
+              <button id="deleteTranslationBtn"></button>
+              <div id="runHint"></div>
+            </div>
+          </details>
+
+          <!-- 5. Кнопка запуска -->
+          <button type="button" class="studio-run-btn" id="startBtn">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span id="startBtnText">Начать перевод</span>
+          </button>
+        </div>
+
+        <!-- Правая панель: Инспектор потока перевода (Live Translation Inspector) -->
+        <div class="studio-pane-right">
+          <!-- Живая плашка этапа во время перевода (без перехода со страницы) -->
+          <div class="studio-run-bar hidden" id="studioRunBar">
+            <div class="studio-run-left">
+              <span class="studio-stage-pill" id="studioStageBadge">Подготовка</span>
+              <span class="studio-stage-msg" id="studioStageMsg">Инициализация конвейера перевода…</span>
+            </div>
+            <div class="studio-run-right">
+              <span class="studio-mini-stat" title="Скорость перевода, токенов в секунду">Скорость: <strong id="studioRunSpeedStat">—</strong></span>
+              <span class="studio-mini-stat" title="Взято из памяти переводов (TM)">Кэш: <strong id="studioCacheStat">0</strong></span>
+              <span class="studio-mini-stat" title="Ошибки / пропущено">Ошибок: <strong id="studioErrStat">0</strong></span>
+              <button type="button" class="btn ghost sm danger" id="studioStopBtn"><span class="i" data-icon="stop"></span>Остановить</button>
+            </div>
+          </div>
+
+          <!-- Итоговая плашка завершения перевода прямо в Studio -->
+          <div class="studio-result-banner hidden" id="studioResultBanner">
+            <div class="studio-res-main">
+              <span class="studio-res-ico ok" id="studioResIco"><span class="i" data-icon="check-circle"></span></span>
+              <div class="grow">
+                <div class="studio-res-title" id="studioResTitle">Игра русифицирована!</div>
+                <div class="studio-res-sub" id="studioResSub">Запускайте игру или отредактируйте строки в String Studio.</div>
+              </div>
+              <div class="studio-res-stats" id="studioResStats"></div>
+            </div>
+            <div class="studio-res-actions">
+              <button type="button" class="btn ghost sm" id="studioResOpen"><span class="i" data-icon="folder"></span>Папка игры</button>
+              <button type="button" class="btn ghost sm" id="studioResEditor"><span class="i" data-icon="edit"></span>Редактор строк</button>
+              <button type="button" class="btn ghost sm warn hidden" id="studioResUntranslated"><span class="i" data-icon="alert"></span>Уточнить (<span id="studioResUntransCount">0</span>)</button>
+              <button type="button" class="btn ghost sm" id="studioResExport"><span class="i" data-icon="upload"></span>Экспорт ZIP</button>
+              <button type="button" class="btn ghost sm danger hidden" id="studioResRestore"><span class="i" data-icon="undo"></span>Откатить</button>
+              <button type="button" class="icon-btn sm" id="studioResClose" title="Скрыть уведомление"><span class="i" data-icon="x"></span></button>
+            </div>
+          </div>
+
+          <!-- Динамическая плашка пробного перевода -->
+          <div class="studio-preview-bar hidden" id="studioPreviewBar">
+            <div class="pv-bar-left">
+              <span class="pv-tag">Пробный перевод</span>
+              <span class="pv-desc" id="studioPreviewDesc">Контрольная выборка 20 строк. Игра не изменяется.</span>
+            </div>
+            <div class="pv-bar-actions">
+              <button type="button" class="btn ghost sm" id="studioPvAgainBtn" title="Перевести другие 20 строк">
+                <span class="i" data-icon="refresh"></span><span>Другие строки</span>
+              </button>
+              <button type="button" class="btn primary sm" id="studioPvGoBtn" title="Запустить полную локализацию игры">
+                <span class="i" data-icon="play"></span><span>Запустить локализацию</span>
+              </button>
+              <button type="button" class="icon-btn sm" id="studioPvCloseBtn" title="Закрыть режим пробного перевода">
+                <span class="i" data-icon="x"></span>
+              </button>
+            </div>
+          </div>
+
+          <section class="studio-project-progress quiet-hero hidden" id="studioProjectProgress" aria-live="polite">
+            <div class="spp-left">
+              <div class="kicker">Прогресс проекта</div>
+              <div class="spp-pct" id="studioProjectPct">—</div>
+              <div class="spp-line" id="studioProjectLine">Загрузка сводки проекта…</div>
+            </div>
+            <div class="spp-body">
+              <div class="spp-bar" role="progressbar" aria-label="Прогресс перевода проекта" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="studioProjectBar">
+                <div class="spp-fill" id="studioProjectFill"></div>
+              </div>
+              <div class="spp-stats">
+                <span class="spp-stat"><b id="studioProjectAi">—</b><small>переведено ИИ</small></span>
+                <span class="spp-stat"><b id="studioProjectEmpty">—</b><small>ждут перевода</small></span>
+                <span class="spp-stat"><b id="studioProjectManual">—</b><small>вручную</small></span>
+                <span class="spp-stat"><b id="studioProjectErrors">—</b><small>ошибок тегов</small></span>
+              </div>
+            </div>
+          </section>
+
+          <section class="quiet-recent" aria-label="Последние строки">
+            <div class="quiet-recent-head">
+              <span class="studio-card-title">Последние строки</span>
+              <button class="link" type="button" onclick="showPage('editor')">Все строки →</button>
+            </div>
+
+          <div class="studio-table-head">
+            <span>#</span>
+            <span>Персонаж</span>
+            <span>Оригинал (EN)</span>
+            <span>Перевод Kotodama (RU)</span>
+            <span>Статус</span>
+          </div>
+
+          <div class="studio-stream" id="studioStream">
+            <div class="studio-stream-empty">
+              <div class="empty-icon"><span class="i" data-icon="sparkles"></span></div>
+              <div class="empty-title">Готово к локализации</div>
+              <div class="empty-sub">Выберите игру и нажмите «Начать перевод», чтобы выбрать режим запуска и начать потоковый перевод.</div>
+            </div>
+          </div>
+          </section>
+
+          <div class="studio-bottom-bar">
+            <div class="studio-progress-wrap">
+              <span class="studio-pct-val js-progress-pct" id="progressPct">0%</span>
+              <div class="studio-bar-track">
+                <div class="studio-bar-fill js-progress-fill" id="progressFill" style="width: 0%;"></div>
+              </div>
+              <span class="studio-progress-lines" id="progressLines">0 / 0 строк</span>
+            </div>
+            <div class="studio-speed-stats">
+              <span>Скорость: <strong class="stat-val" id="studioSpeedStat">Ожидание</strong></span>
+              <span>Осталось: <strong class="stat-val" id="studioEtaStat">—</strong></span>
+              <span>Слотов: <strong class="stat-val" id="studioSlotsStat">2 (CUDA)</strong></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ============ РЕДАКТОР И КОРРЕКТОР СТРОК (STRING STUDIO) ============ -->
+    <section class="page" id="page-editor">
+      <div class="editor-shell">
+        <!-- Заголовок страницы -->
+        <header class="quiet-editor-head">
+          <div>
+            <div class="page-head-jp">String Studio // 翻訳編集</div>
+            <h1>Редактор строк</h1>
+            <p>Сначала работа с выбранной строкой, затем массовые операции. Несохранённые изменения видны всегда.</p>
+          </div>
+          <div class="quiet-editor-head-actions">
+            <span class="editor-dirty-badge hidden" id="editorDirtyBadge" role="status" aria-live="polite">● Есть несохранённые изменения</span>
+            <button type="button" class="btn primary sm" id="editorSaveBtn"><span class="i" data-icon="check"></span>Сохранить и применить к игре</button>
+          </div>
+        </header>
+
+        <!-- Игра и действия -->
+        <div class="quiet-editor-bar">
+          <div class="editor-game-info">
+            <div class="editor-game-badge">
+              <span class="muted small">Игра:</span>
+              <b id="editorGameTitle">Игра не выбрана</b>
+              <select id="editorGameSelect" class="editor-select" style="display:none;" aria-label="Игра для редактирования"></select>
+              <span class="editor-chip" id="editorEngineBadge">—</span>
+              <span class="muted small" id="editorStatsBadge">0 строк</span>
+            </div>
+          </div>
+          <div class="quiet-editor-main-actions">
+            <button type="button" class="btn sm" id="editorRetranslateBtn" title="Доперевести текущие отфильтрованные строки (непереведённые или с ошибками тегов) нейросетью"><span class="i" data-icon="sparkles"></span>Доперевести (<span id="edRetranslateCount">0</span>)</button>
+            <button type="button" class="btn sm" id="editorBatchReplaceBtn"><span class="i" data-icon="search"></span>Найти и заменить</button>
+            <details class="quiet-editor-menu">
+              <summary>CSV и импорт</summary>
+              <div class="quiet-editor-menu-body">
+                <button type="button" class="btn ghost sm" id="editorImportMissedBtn" title="Импортировать непереведённые экранные строки из игры (kotodama_missed.json)"><span class="i" data-icon="refresh"></span>Из игры <span class="editor-tab-cnt hidden" id="edMissedBadge">0</span></button>
+                <button type="button" class="btn ghost sm" id="editorExportBtn"><span class="i" data-icon="upload"></span>Экспорт (CSV)</button>
+                <button type="button" class="btn ghost sm" id="editorImportCsvBtn" title="Импортировать исправленный CSV (формат экспорта)"><span class="i" data-icon="download"></span>Импорт (CSV)</button>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- Filters & Search Bar -->
+        <div class="editor-filter-ribbon quiet-editor-filters">
+          <div class="editor-tabs">
+            <button type="button" class="editor-tab active" data-filter="all">Все <span class="editor-tab-cnt" id="edCntAll">0</span></button>
+            <button type="button" class="editor-tab" data-filter="empty">Не переведено <span class="editor-tab-cnt" id="edCntEmpty">0</span></button>
+            <button type="button" class="editor-tab" data-filter="ai">Нейросеть <span class="editor-tab-cnt" id="edCntAi">0</span></button>
+            <button type="button" class="editor-tab" data-filter="manual">Ручные <span class="editor-tab-cnt" id="edCntManual">0</span></button>
+            <button type="button" class="editor-tab" data-filter="error">Ошибки тегов <span class="editor-tab-cnt" id="edCntError">0</span></button>
+          </div>
+
+          <div class="editor-controls-row">
+            <select class="editor-select" id="editorSpeakerSelect" aria-label="Фильтр по персонажу">
+              <option value="all">Все персонажи</option>
+            </select>
+            <div class="editor-search-box">
+              <span class="i" data-icon="search"></span>
+              <input type="text" id="editorSearchInput" placeholder="Поиск по оригиналу или переводу..." spellcheck="false" aria-label="Поиск по оригиналу или переводу">
+              <button type="button" class="editor-clear-search hidden" id="editorClearSearch">✕</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2-Pane Workspace -->
+        <div class="editor-workspace">
+          <!-- Left: Table of Strings -->
+          <div class="editor-table-pane">
+            <div class="editor-table-head">
+              <div class="th-id">#</div>
+              <div class="th-speaker">Персонаж</div>
+              <div class="th-src">Оригинал (EN)</div>
+              <div class="th-tgt">Перевод (RU)</div>
+              <div class="th-status">Статус</div>
+            </div>
+            <div class="editor-table-body" id="editorTableBody">
+              <div class="editor-empty-state" id="editorEmptyState">
+                <span class="i big" data-icon="edit"></span>
+                <h3 id="editorEmptyTitle">Выберите игру для редактирования строк</h3>
+                <p class="muted" id="editorEmptyText">Откройте проект игры на вкладке «Русификация» или выполните пробный перевод, чтобы строки загрузились в редактор.</p>
+              </div>
+            </div>
+            <div class="editor-pager hidden" id="editorPager">
+              <button type="button" class="btn ghost sm" id="edPrevPageBtn">← Пред.</button>
+              <span class="editor-page-info" id="edPageInfo">Стр. 1 из 1</span>
+              <button type="button" class="btn ghost sm" id="edNextPageBtn">След. →</button>
+            </div>
+          </div>
+
+          <!-- Right: Inspector & Focus Safe Editor -->
+          <div class="editor-inspect-pane" id="editorInspectPane">
+            <!-- Header & Meta -->
+            <div class="editor-card">
+              <div class="editor-card-head">
+                <span class="editor-meta-label" id="edMetaStringId">#0 • Файл: —</span>
+                <div class="row gap-xs">
+                  <span class="editor-tag-badge" id="edLenBadge">0 / 0</span>
+                  <span class="editor-tag-badge ok" id="edTagStatusBadge">✓ Теги совпадают</span>
+                </div>
+              </div>
+              <div class="editor-orig-box" id="edOrigBox">
+                Выберите строку в таблице слева для редактирования
+              </div>
+              <div class="editor-orig-tags hidden" id="edOrigTagsBar"></div>
+            </div>
+
+            <!-- Edit Area -->
+            <div class="editor-card">
+              <div class="editor-card-head">
+                <span class="editor-card-title">Редактирование перевода (RU)</span>
+                <div class="editor-quick-tags">
+                  <button type="button" class="tag-insert-btn accent hidden" id="edFixTagsBtn" title="Восстановить маркеры KOTO и заменить ошибочные теги на оригинальные из EN одной кнопкой">Исправить теги</button>
+                  <button type="button" class="tag-insert-btn" data-tag-open="{i}" data-tag-close="{/i}">{i}курсив{/i}</button>
+                  <button type="button" class="tag-insert-btn" data-tag-open="{b}" data-tag-close="{/b}">{b}жирный{/b}</button>
+                  <button type="button" class="tag-insert-btn" data-tag-open="%s" data-tag-close="">%s</button>
+                  <button type="button" class="tag-insert-btn" id="edCopyOrigBtn">Копировать EN</button>
+                </div>
+              </div>
+              <textarea class="editor-textarea" id="edTextarea" placeholder="Введите перевод строки..." aria-label="Перевод выбранной строки"></textarea>
+            </div>
+
+            <!-- Scene Context -->
+            <div class="editor-card">
+              <div class="editor-card-head">
+                <span class="editor-card-title">Контекст сцены</span>
+              </div>
+              <div class="editor-context-list" id="edContextList">
+                <div class="context-snippet muted">Предыдущая и следующая реплики отобразятся при выборе строки.</div>
+              </div>
+            </div>
+
+            <!-- AI Variations / Smart Assist -->
+            <div class="editor-card">
+              <div class="editor-card-head">
+                <span class="editor-card-title">Варианты Kotodama AI</span>
+                <button type="button" class="tag-insert-btn" id="edRegenAiBtn" title="Сгенерировать реальные варианты через нейросеть">Перегенерировать</button>
+              </div>
+              <div class="editor-ai-vars" id="edAiVars">
+                <div class="ai-var-pill" id="edAiVar1">
+                  <span class="ai-var-text">—</span>
+                  <span class="ai-var-tone">Игривый</span>
+                </div>
+                <div class="ai-var-pill" id="edAiVar2">
+                  <span class="ai-var-text">—</span>
+                  <span class="ai-var-tone">Литературный</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Bottom Actions -->
+            <div class="editor-inspect-foot">
+              <div class="editor-hotkey-hint">
+                <kbd>Ctrl</kbd> + <kbd>Enter</kbd> <span>Сохранить и следующая</span>
+              </div>
+              <button type="button" class="btn primary" id="edApplyNextBtn">Принять и дальше →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Batch Replace Modal -->
+    <div class="modal hidden" id="batchReplaceModal" role="dialog" aria-modal="true" aria-label="Найти и заменить">
+      <div class="modal-card" style="width: 480px;">
+        <div class="modal-head">
+          <div class="editor-brand-pill" style="font-size: 11px;">FIND & REPLACE // 検索と置換</div>
+          <button type="button" class="modal-close" data-close aria-label="Закрыть">✕</button>
+        </div>
+        <h3 style="margin-top: 8px; margin-bottom: 14px;">Пакетная замена текста</h3>
+        <div class="col gap" style="margin-bottom: 16px;">
+          <label class="small muted">Найти текст:</label>
+          <input type="text" id="batchFindInput" placeholder="Что ищем..." style="background:#07090e; border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:8px 12px; color:#fff;" aria-label="Что найти">
+          <label class="small muted">Заменить на:</label>
+          <input type="text" id="batchReplaceInput" placeholder="На что заменить..." style="background:#07090e; border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:8px 12px; color:#fff;" aria-label="На что заменить">
+          <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:#cbd5e1; cursor:pointer;">
+            <input type="checkbox" id="batchMatchCase"> Учитывать регистр букв
+          </label>
+        </div>
+        <div class="row gap end">
+          <button type="button" class="btn ghost" data-close>Отмена</button>
+          <button type="button" class="btn primary" id="batchExecuteBtn">Заменить во всех строках</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ процесс ============ -->
+    <section class="page" id="page-run">
+      <header class="page-head">
+        <div class="page-head-jp">処理中 // EXECUTION LOG</div>
+        <h1 id="runGame">Русификация</h1>
+        <p id="runSub"></p>
+      </header>
+
+      <ol class="stepper" id="stepper"></ol>
+
+      <div class="card progress-card" id="progressCard">
+        <div class="progress-top">
+          <div class="progress-title" id="progressTitle">Подготовка…</div>
+          <div class="progress-pct js-progress-pct" id="runProgressPct"></div>
+        </div>
+        <div class="bar big"><div class="bar-fill js-progress-fill" id="runProgressFill"></div></div>
+        <div class="progress-msg muted" id="progressMsg"></div>
+      </div>
+
+      <div class="card result hidden" id="resultCard">
+        <div class="result-head">
+          <div class="result-ico" id="resultIco"></div>
+          <div class="grow">
+            <h2 id="resultTitle"></h2>
+            <p class="muted" id="resultText"></p>
+          </div>
+        </div>
+        <div class="stats" id="resultStats"></div>
+        <div class="msgs" id="resultMsgs"></div>
+        <div class="row gap end">
+          <button class="btn ghost" id="resOpen"><span class="i" data-icon="folder-open"></span>Открыть папку игры</button>
+          <button class="btn ghost" id="resRestore"><span class="i" data-icon="undo"></span>Откатить</button>
+          <button class="btn ghost danger" id="resDelete" title="Полностью удалить перевод и кэш проекта"><span class="i" data-icon="trash"></span>Удалить перевод</button>
+          <button class="btn accent hidden" id="resUntranslated"><span class="i" data-icon="edit"></span>Уточнить перевод (<span id="resUntranslatedCount">0</span>)</button>
+
+          <button class="btn" id="resExport"><span class="i" data-icon="package"></span>Создать файл перевода (Kotodama)</button>
+          <button class="btn primary" id="resBack">Готово</button>
+        </div>
+      </div>
+
+      <div class="card log-card">
+        <div class="log-head"><span>Журнал</span>
+          <button class="btn ghost sm" id="logReport" title="Готовый текст для сообщения об ошибке: версия, система, игра и журнал — без ключей и личных путей"><span class="i" data-icon="copy"></span>Скопировать отчёт об ошибке</button></div>
+        <div class="log" id="log"></div>
+      </div>
+
+      <div class="run-foot" id="runFoot">
+        <button class="btn danger" id="stopBtn"><span class="i" data-icon="stop"></span>Остановить</button>
+        <span class="muted small">Прогресс сохраняется — при следующем запуске перевод продолжится с того же места.</span>
+      </div>
+    </section>
+
+    <!-- ============ мои игры ============ -->
+    <section class="page wide" id="page-games">
+      <header class="page-head">
+        <div class="page-head-jp">遊戯庫 // GAME ARCHIVE</div>
+        <h1>Мои игры</h1>
+        <p>Статус, движок и действия — раздельно. Разрушительные операции не соседствуют с запуском игры.</p>
+      </header>
+
+      <div class="games-layout">
+      <aside class="games-spotlight" aria-label="Выбранная игра">
+      <!-- HERO DECK SPOTLIGHT -->
+      <div class="hero-deck" id="heroDeck">
+        <div class="hero-deck-banner" id="heroDeckBanner">
+          <div class="hero-deck-cover" id="heroDeckCover"></div>
+          <div class="hero-deck-overlay"></div>
+          <div class="hero-deck-content">
+            <div class="hero-deck-badge-line">
+              <span class="hud-bracket">[</span>
+              <span class="hero-tag-txt">Продолжить работу</span>
+              <span class="hud-bracket">]</span>
+              <span class="hero-deck-subtag" id="heroDeckSubtag">KOTODAMA ENGINE ACTIVE</span>
+            </div>
+            <h2 class="hero-deck-title" id="heroDeckTitle">Выберите игру для локализации</h2>
+            <div class="hero-deck-info" id="heroDeckInfo">
+              <span class="hero-deck-path mono" id="heroDeckPath">Нажмите на любую карточку ниже, чтобы подготовить к русификации</span>
+            </div>
+            <div class="hero-deck-progress hidden" id="heroDeckProgress">
+              <div class="hdp-head"><span>Прогресс перевода</span><b id="heroDeckPct">—</b></div>
+              <div class="hdp-track"><span id="heroDeckFill"></span></div>
+              <div class="hdp-caption" id="heroDeckCaption"></div>
+            </div>
+            <div class="hero-deck-meta" id="heroDeckMeta">
+              <span class="chip accent" id="heroDeckEngine">Kotodama AI Engine</span>
+              <span class="chip ok" id="heroDeckStatus">● Все системы готовы</span>
+            </div>
+            <div class="hero-deck-actions" id="heroDeckActions">
+              <button class="btn primary big" id="heroDeckPrimary"><span class="i" data-icon="play"></span>Русифицировать</button>
+              <button class="btn" id="heroDeckQueue"><span class="i" data-icon="layers"></span>＋ В очередь</button>
+              <button class="btn ghost" id="heroDeckFolder"><span class="i" data-icon="folder-open"></span>Папка игры</button>
+              <button class="btn ghost" id="heroDeckDetails" type="button"><span class="i" data-icon="info"></span>Детали</button>
+            </div>
+            <details class="quiet-overflow hero-more" id="heroMoreActions">
+              <summary aria-label="Другие действия">⋯</summary>
+              <div class="quiet-overflow-body">
+                <button class="btn ghost" id="heroDeckScratch"><span class="i" data-icon="refresh"></span>С нуля</button>
+                <button class="btn ghost danger" id="heroDeckDelete" title="Полностью удалить перевод"><span class="i" data-icon="trash"></span>Удалить</button>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+
+      </aside>
+      <div class="games-browse">
+      <div class="toolbar">
+        <label class="search"><span class="i" data-icon="search"></span>
+          <input id="gameSearch" type="text" placeholder="Поиск по названию, пути, движку…" spellcheck="false" aria-label="Поиск игры">
+          <button type="button" class="search-clear hidden" id="gameSearchClear" title="Очистить поиск">✕</button></label>
+        <div class="filters filters-grouped" id="gameFilters">
+          <div class="filter-line">
+            <span class="filter-group-label">Статус</span>
+            <div class="filter-group" role="group" aria-label="Статус игры">
+              <button class="filter active" data-filter-group="status" data-filter-value="all" aria-pressed="true">Все<span class="cnt" data-cnt="all"></span></button>
+              <button class="filter" data-filter-group="status" data-filter-value="supported" aria-pressed="false">Можно перевести<span class="cnt" data-cnt="supported"></span></button>
+              <button class="filter" data-filter-group="status" data-filter-value="russified" aria-pressed="false">Русифицированы<span class="cnt" data-cnt="russified"></span></button>
+              <button class="filter hidden" data-filter-group="status" data-filter-value="hidden" id="filterHidden" aria-pressed="false"><span class="i" data-icon="eye-off"></span>Скрытые<span class="cnt" data-cnt="hidden"></span></button>
+            </div>
+          </div>
+          <div class="filter-line">
+            <span class="filter-group-label">Движок</span>
+            <div class="filter-group" role="group" aria-label="Игровой движок">
+              <button class="filter active" data-filter-group="engine" data-filter-value="all" aria-pressed="true">Любой</button>
+              <button class="filter" data-filter-group="engine" data-filter-value="rpgmaker" aria-pressed="false">RPG Maker<span class="cnt" data-cnt="rpgmaker"></span></button>
+              <button class="filter" data-filter-group="engine" data-filter-value="unity" aria-pressed="false">Unity<span class="cnt" data-cnt="unity"></span></button>
+              <button class="filter" data-filter-group="engine" data-filter-value="renpy" aria-pressed="false">Ren'Py<span class="cnt" data-cnt="renpy"></span></button>
+              <button class="filter" data-filter-group="engine" data-filter-value="unreal" aria-pressed="false">Unreal Engine<span class="cnt" data-cnt="unreal"></span></button>
+              <button class="filter" data-filter-group="engine" data-filter-value="godot" aria-pressed="false">Godot<span class="cnt" data-cnt="godot"></span></button>
+              <button class="filter" data-filter-group="engine" data-filter-value="wolf" aria-pressed="false">Wolf RPG<span class="cnt" data-cnt="wolf"></span></button>
+            </div>
+          </div>
+          <div class="filter-line">
+            <span class="filter-group-label">Сервис</span>
+            <div class="filter-group" role="group" aria-label="Способ работы с игрой">
+              <button class="filter active" data-filter-group="service" data-filter-value="all" aria-pressed="true">Все способы</button>
+              <button class="filter" data-filter-group="service" data-filter-value="overlay" aria-pressed="false">Только оверлей<span class="cnt" data-cnt="overlay"></span></button>
+            </div>
+          </div>
+        </div>
+        <select id="gameSort" class="editor-select" style="height:34px; margin-left:4px;" title="Сортировка игр" aria-label="Сортировка игр">
+          <option value="default">По умолчанию</option>
+          <option value="title">По названию (А–Я)</option>
+          <option value="status">Сначала русифицированные</option>
+          <option value="engine">По движку</option>
+        </select>
+      </div>
+      <div class="toolbar-2">
+        <div class="lib-status muted small" id="libStatus"></div>
+        <div class="row gap">
+          <button class="icon-btn" id="libRefresh" title="Найти игры заново"><span class="i" data-icon="refresh"></span></button>
+          <button class="btn ghost sm" id="libAdd"><span class="i" data-icon="plus"></span>Добавить папку игры</button>
+          <button class="btn sm" id="libImport"><span class="i" data-icon="package"></span>Установить перевод Kotodama</button>
+        </div>
+      </div>
+      <div class="games-grid" id="gamesGrid"></div>
+      <div class="empty hidden" id="gamesEmpty">
+        <span class="i big" data-icon="gamepad"></span>
+        <b id="gamesEmptyTitle">Игры не найдены</b>
+        <p class="muted" id="gamesEmptyText">Добавьте папку игры вручную или укажите папки для поиска в настройках.</p>
+      </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ============ живой перевод ============ -->
+    <section class="page" id="page-live">
+      <header class="page-head">
+        <div class="page-head-jp">画面認識 // LIVE OCR TRANSLATION</div>
+        <h1>Живой перевод</h1>
+        <p>Переводит экран игры поверх оригинала: интерфейс, диалоги и надписи на картинках и текстурах.
+          Файлы игры не меняются — подходит для Game Pass и любых движков.</p>
+      </header>
+
+      <div class="card live-hero" id="liveHero">
+        <div class="grow">
+          <h2 id="liveTitle">Живой перевод выключен</h2>
+          <p class="muted" id="liveSub">Включите один раз — дальше перевод сам появляется в играх, пока работает значок в трее.</p>
+        </div>
+        <span class="live-count hidden" id="liveCount"></span>
+        <button class="btn primary live-power-btn" id="livePower" type="button" title="Включить или выключить"><span class="i" data-icon="power"></span><span id="livePowerLabel">Включить живой перевод</span></button>
+      </div>
+
+      <div class="card live-now hidden" id="liveNow">
+        <div class="live-now-head">
+          <span class="live-dot on"></span>
+          <div class="grow"><b id="liveGame"></b><div class="muted small" id="liveReason"></div></div>
+        </div>
+        <div class="row gap wrap">
+          <button class="btn sm" data-live="toggle"><span class="i" data-icon="eye-off"></span><span id="livePauseTxt">Скрыть перевод</span></button>
+          <button class="btn sm" id="liveNowBtn" data-live="now"><span class="i" data-icon="zap"></span>Перевести сейчас</button>
+          <button class="btn ghost sm hidden" id="liveRegionClear" data-live="region_clear"><span class="i" data-icon="x"></span>Сбросить область</button>
+          <button class="btn ghost sm" data-live="mark?list=never"><span class="i" data-icon="stop"></span>Не переводить эту игру</button>
+        </div>
+        <div class="muted small" id="liveInfo"></div>
+      </div>
+
+      <div class="card state-card warn hidden" id="liveHint">
+        <span class="i big" data-icon="alert"></span>
+        <div class="grow"><b id="liveHintTitle">Живой перевод не видит игру</b><div class="muted small" id="liveHintText"></div></div>
+      </div>
+
+      <div class="card state-card hidden" id="liveCand">
+        <span class="i big" data-icon="live"></span>
+        <div class="grow"><b id="liveCandTitle"></b>
+          <div class="muted small">Окно не на весь экран и его нет в «Моих играх», поэтому оно не переводится.
+            Если это игра — включите перевод для неё.</div></div>
+        <button class="btn sm" data-live="mark?list=always&amp;what=candidate"><span class="i" data-icon="check"></span>Переводить это окно</button>
+      </div>
+
+      <div class="card state-card warn hidden" id="liveOcr">
+        <span class="i big" data-icon="alert"></span>
+        <div class="grow"><b id="liveOcrTitle">Нужно распознавание английского текста</b>
+          <div class="muted small" id="liveOcrText">Это бесплатный компонент Windows. Установка займёт минуту
+            (нужны права администратора), потом нажмите «Проверить снова».</div></div>
+        <div class="col gap-s">
+          <button class="btn primary sm" id="liveOcrInstall"><span class="i" data-icon="download"></span>Установить</button>
+          <button class="btn ghost sm" id="liveOcrRetry"><span class="i" data-icon="refresh"></span>Проверить снова</button>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2>Способ перевода</h2>
+          <div class="seg" id="liveMode">
+            <button data-mode="auto" aria-pressed="true"><b>Как в «Русификации»</b><span>Наследует выбранную модель</span></button>
+            <button data-mode="machine" aria-pressed="false"><b>Машинный</b><span>Быстро, офлайн, без видеокарты</span></button>
+            <button data-mode="cloud" aria-pressed="false"><b>Облачная нейросеть</b><span>Лучшее качество, нужен интернет</span></button>
+            <button data-mode="local" aria-pressed="false"><b>Нейросеть на ПК</b><span>Локально, 1–3 секунды</span></button>
+          </div>
+          <p class="hint" id="liveModeHint"></p>
+        </div>
+        <div class="card">
+          <h2>Вид перевода</h2>
+          <label class="range"><span>Размер текста <b id="liveScaleVal"></b></span>
+            <input type="range" id="liveScale" min="70" max="160" step="5" aria-label="Размер текста в живом переводе"></label>
+          <label class="range"><span>Непрозрачность плашки <b id="liveOpacityVal"></b></span>
+            <input type="range" id="liveOpacity" min="50" max="100" step="2" aria-label="Непрозрачность плашки в живом переводе"></label>
+          <div class="live-preview"><div class="live-plate" id="livePlate">Добро пожаловать, путник! Деревня давно ждёт тебя.</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="setting">
+          <div class="grow"><b>Надписи на картинках и текстурах</b>
+            <div class="muted small">Когда экран замирает (меню, табличка, диалог ждёт клика), кадр распознаётся
+              ещё раз подробнее — в полном разрешении или в нескольких вариантах. Так находятся надписи на картинках,
+              текстурах, кнопках-картинках, мелкий, пиксельный и стилизованный текст. На слабом ПК можно выключить.</div></div>
+          <label class="switch"><input type="checkbox" id="liveDeep" role="switch" aria-label="Надписи на картинках и текстурах"><span></span></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="setting">
+          <div class="grow"><b>Запускать вместе с Windows</b>
+            <div class="muted small">Живой перевод будет ждать игры в трее (значок у часов) сразу после входа в Windows.</div></div>
+          <label class="switch"><input type="checkbox" id="liveAutostart" role="switch" aria-label="Запускать живой перевод вместе с Windows"><span></span></label>
+        </div>
+      </div>
+
+      <details class="card live-details">
+        <summary>Горячие клавиши</summary>
+        <div class="keys">
+          <div><kbd>Alt</kbd>+<kbd>T</kbd><span>показать или скрыть перевод</span></div>
+          <div><kbd>Alt</kbd>+<kbd>Y</kbd><span>перевести сейчас, не дожидаясь, пока текст допечатается</span></div>
+          <div><kbd>Alt</kbd>+<kbd>R</kbd><span>обвести мышью область с текстом (например, только окно диалогов) — запомнится для этой игры</span></div>
+        </div>
+        <p class="muted small">Клавиши работают только пока на экране игра — в остальных программах сочетания
+          не перехватываются. В играх, русифицированных программой, Alt+T остаётся за игрой: там он переключает
+          её собственный перевод и оригинал. Игра в окне не распозналась сама — пункт «Переводить окно…» в меню значка в трее
+          или кнопка выше.</p>
+        <p class="muted small warn-text hidden" id="liveKeysBusy"></p>
+      </details>
+
+      <details class="card live-details">
+        <summary>Какие окна переводятся</summary>
+        <p class="muted small">Сами: игры из «Моих игр», игры, которые Windows знает по игровой панели Xbox, игры
+          в окне, если рядом с их exe файлы игрового движка (Unity, Ren'Py, RPG Maker, Unreal, Godot, GameMaker…) или
+          они русифицированы программой, и любые окна на весь экран. Браузеры, мессенджеры, плееры и банковские
+          программы — никогда: их экран даже не распознаётся.</p>
+        <div class="lists">
+          <div><b>Всегда переводить</b><div class="folder-list" id="liveAlways"></div></div>
+          <div><b>Никогда не переводить</b><div class="folder-list" id="liveNever"></div></div>
+        </div>
+      </details>
+
+      <div class="card">
+        <h2>Последние переводы</h2>
+        <div class="feed" id="liveFeed"><span class="muted small">Здесь появятся переведённые фразы.</span></div>
+      </div>
+
+      <details class="card live-details">
+        <summary>Чтобы всё работало</summary>
+        <ul>
+          <li>Игра — в оконном режиме или «Окно без рамки» (Borderless): поверх эксклюзивного полноэкранного режима Windows ничего не рисует.</li>
+          <li>Для игр на Unity, Ren'Py и RPG Maker лучше всего вместе: «Русификация» файлами переводит интерфейс и
+            диалоги прямо в игре, с её шрифтами и без задержки, а живой перевод дополняет её — надписи на картинках
+            и текстурах. Русский текст он не трогает.</li>
+          <li>Машинный перевод — самый быстрый и не нагружает видеокарту. Нейросеть переводит лучше, но с задержкой в 1–3 секунды.</li>
+        </ul>
+      </details>
+    </section>
+
+    <!-- ============ модели ============ -->
+    <section class="page" id="page-models">
+      <header class="page-head">
+        <div class="page-head-jp">神経網 // NEURAL MODELS</div>
+        <h1>Модели</h1>
+        <p>Одно место для LLM и офлайн-переводчика. Размеры в одной системе единиц, рекомендация — с учётом вашей видеокарты.</p>
+      </header>
+      <div class="card models-summary">
+        <div class="grow">
+          <div class="studio-card-title">Ваша конфигурация</div>
+          <div class="models-hw" id="modelsHwText">Определение видеокарты…</div>
+        </div>
+        <span class="chip good" id="modelsRecommended">…</span>
+        <span class="chip info" id="modelsInstalledCount">…</span>
+      </div>
+      <div id="modelsList" class="model-sections"></div>
+      <div class="card" id="ggufDiskCard">
+        <div class="row between" style="margin-bottom: 10px;">
+          <div>
+            <b>Файлы моделей на диске (GGUF / .part)</b>
+            <div class="muted small" id="ggufDiskTotal">Проверка папки models/gguf…</div>
+          </div>
+          <button class="btn ghost sm" id="ggufDiskRefresh"><span class="i" data-icon="refresh"></span>Обновить</button>
+        </div>
+        <div class="list" id="ggufDiskList"></div>
+      </div>
+      <div class="card">
+        <div class="list-row">
+          <span class="i big" data-icon="database"></span>
+          <div class="grow"><b>Память переводов</b><div class="muted small" id="memInfo">Уже переведённые строки — повторный запуск и другие игры не тратят время и деньги на них.</div></div>
+          <div class="row gap-s">
+            <button class="btn sm" id="openTmManagerBtn"><span class="i" data-icon="search"></span>Обзор базы</button>
+            <button class="btn ghost" id="clearMem"><span class="i" data-icon="trash"></span>Очистить</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="list-row">
+          <span class="i big" data-icon="folder"></span>
+          <div class="grow"><b>Папка данных</b><div class="muted small mono" id="dataDir"></div></div>
+          <button class="btn ghost" id="openData"><span class="i" data-icon="folder-open"></span>Открыть</button>
+        </div>
+      </div>
+    </section>
+
+    
+    <!-- ============ очередь русификации ============ -->
+    <section class="page" id="page-queue">
+      <header class="page-head row between">
+        <div>
+          <div class="page-head-jp">実行列 // AUTOMATION QUEUE</div>
+          <h1>Очередь задач</h1>
+          <p>Последовательный автоматический перевод нескольких игр подряд. Удобно поставить на ночь.</p>
+        </div>
+        <div class="row gap">
+          <button class="btn primary big" id="queueRunBtn"><span class="i" data-icon="play"></span>Запустить очередь</button>
+          <button class="btn ghost" id="queueClearBtn"><span class="i" data-icon="trash"></span>Очистить</button>
+        </div>
+      </header>
+
+      <div id="queueEmpty" class="card queue-empty-state">
+        <span class="i queue-empty-icon" data-icon="layers"></span>
+        <h3>Очередь задач пуста</h3>
+        <p class="muted">Выберите игру в «Моих играх» и нажмите «＋ В очередь» в spotlight выбранной игры.</p>
+        <button class="btn" type="button" onclick="showPage('games')">Перейти в Мои игры</button>
+      </div>
+
+      <div class="queue-list" id="queueList"></div>
+      <section class="card queue-shutdown-card" aria-label="Автоматическое выключение ПК">
+        <div class="row between queue-shutdown-row">
+          <div class="row gap queue-shutdown-text">
+            <div class="queue-warning-mark" aria-hidden="true">!</div>
+            <div>
+              <div class="queue-warning-kicker">После завершения очереди <span class="chip warn">опасное действие</span></div>
+              <b>Выключить компьютер</b>
+              <div class="muted small">Windows завершит работу после перевода всех игр. До выключения останется 60 секунд на отмену.</div>
+            </div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="queueShutdown" role="switch" aria-label="Выключить компьютер после завершения очереди">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+    </section>
+
+    <!-- ============ глоссарий терминов ============ -->
+    <section class="page" id="page-glossary">
+      <header class="page-head row between">
+        <div>
+          <div class="page-head-jp">用語辞書 // GLOSSARY & DICTIONARY</div>
+          <h1>Глоссарий</h1>
+        <p id="glossaryDescription">Общий словарь ключевых слов, имён и терминов — действует для всех игр. Модель соблюдает его при машинном и нейросетевом переводе.</p>
+        </div>
+        <div class="row gap">
+          <details class="quiet-overflow glossary-more">
+            <summary aria-label="Другие действия">⋯</summary>
+            <div class="quiet-overflow-body">
+              <button class="btn ghost danger" id="glossaryClearBtn" title="Удалить все термины из словаря"><span class="i" data-icon="trash"></span>Очистить словарь</button>
+            </div>
+          </details>
+          <button class="btn" id="glossaryImportBtn"><span class="i" data-icon="download"></span>Импорт CSV</button>
+          <button class="btn ghost" id="glossaryExportBtn"><span class="i" data-icon="upload"></span>Экспорт CSV</button>
+          <button class="btn accent" id="glossaryApplyBtn" title="Заменит термины в уже переведённых строках выбранной игры; новые строки будут учитывать словарь автоматически"><span class="i" data-icon="zap"></span>Применить к игре</button>
+        </div>
+      </header>
+
+      <div class="scope-tabs quiet-scope-tabs" id="glossaryScopeTabs" role="tablist" aria-label="Область словаря">
+        <button class="scope-tab active" type="button" data-glossary-scope="global" role="tab" aria-selected="true">Общий словарь</button>
+        <button class="scope-tab" type="button" data-glossary-scope="project" role="tab" aria-selected="false">Для этой игры</button>
+        <span class="gl-scope-hint muted small" id="glossaryScopeHint">Общий словарь · применяется ко всем играм</span>
+      </div>
+
+      <!-- Быстрое добавление -->
+      <div class="card" style="margin-bottom: 16px;">
+        <div class="row gap" style="align-items: flex-end;">
+          <div class="grow">
+            <label class="small muted" style="display:block; margin-bottom: 4px;">Оригинал (English / Japanese):</label>
+            <input type="text" id="glNewSource" placeholder="например, Health Potion" style="width: 100%; border-radius: 8px; padding: 8px 12px; background: var(--bg); border: 1px solid var(--border); color: #fff;" aria-label="Оригинал термина">
+          </div>
+          <div class="grow">
+            <label class="small muted" style="display:block; margin-bottom: 4px;">Русский перевод:</label>
+            <input type="text" id="glNewTarget" placeholder="Зелье здоровья" style="width: 100%; border-radius: 8px; padding: 8px 12px; background: var(--bg); border: 1px solid var(--border); color: #fff;" aria-label="Русский перевод термина">
+          </div>
+          <div style="width: 170px;">
+            <label class="small muted" style="display:block; margin-bottom: 4px;">Категория:</label>
+            <input type="text" id="glNewCat" placeholder="Предмет / Персонаж" style="width: 100%; border-radius: 8px; padding: 8px 12px; background: var(--bg); border: 1px solid var(--border); color: #fff;" aria-label="Категория термина">
+          </div>
+          <button class="btn primary" id="glAddBtn" style="height: 38px; padding: 0 16px;"><span class="i" data-icon="plus"></span>Добавить</button>
+        </div>
+      </div>
+
+      <!-- Поиск по глоссарию -->
+      <div class="row gap between" style="margin-bottom: 12px;">
+        <div class="search gl-search-wrap"><span class="i" data-icon="search"></span><input type="text" id="glSearch" placeholder="Поиск по терминам и переводу…" spellcheck="false" aria-label="Поиск по глоссарию"></div>
+        <span class="muted small" id="glCount">Всего терминов: 0</span>
+      </div>
+
+      <div class="card" style="padding: 0; overflow: hidden; border-radius: 12px;">
+        <div class="gl-table-head row gap muted small" style="padding: 10px 16px; background: var(--bg-2); border-bottom: 1px solid var(--border); font-weight: 600;">
+          <div style="flex: 2;">Оригинал</div>
+          <div style="flex: 2;">Русский перевод</div>
+          <div style="flex: 1.2;">Категория</div>
+          <div style="width: 85px; text-align: right;">Действие</div>
+        </div>
+        <div class="gl-table-body" id="glossaryList" style="max-height: 520px; overflow-y: auto;"></div>
+      </div>
+    </section>
+
+    <!-- ============ шрифты и фиксы ============ -->
+    <section class="page" id="page-fonts">
+      <header class="page-head">
+        <div class="page-head-jp">文字列書体 // FONT INJECTOR</div>
+        <h1>Шрифты</h1>
+        <p>Один шрифт, один статус, одно действие. Если PT Sans уже внедрён в игру, это видно сразу.</p>
+      </header>
+
+      <div class="card" style="margin-bottom: 16px;">
+        <div class="row between">
+          <div>
+            <b>Выбранная игра:</b>
+            <div class="mono small" id="fontGameTitle" style="margin-top: 4px; color: var(--accent); font-weight: 600;">Выберите игру во вкладке «Мои игры»</div>
+          </div>
+          <button class="btn" onclick="showPage('games')">Выбрать другую игру</button>
+        </div>
+      </div>
+
+      <div class="row gap" style="margin-bottom: 16px;">
+        <div class="card grow">
+          <div class="row gap" style="margin-bottom: 8px;">
+            <div class="i" data-icon="font" style="width: 24px; height: 24px; color: var(--accent);"></div>
+            <b>Шрифт PT Sans (Cyrillic Digital Standard)</b>
+            <span class="font-install-badge" id="fontInstallBadge">Проверка…</span>
+          </div>
+          <p class="muted small">Официальный универсальный шрифт с полным набором русских и украинских букв. Решает проблему отсутствия кириллицы в Unity, Ren'Py, RPG Maker и Godot.</p>
+          <div style="margin-top: 14px; padding: 12px; background: var(--bg); border-radius: 8px; font-size: 14.5px; font-family: Segoe UI, sans-serif;">
+            Образец шрифта: <span style="color: var(--ok); font-weight: 600;">Съешь же ещё этих мягких французских булок, да выпей чаю.</span> 1234567890
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row gap">
+          <button class="btn primary big" id="fontApplyBtn"><span class="i" data-icon="check-circle"></span>Внедрить шрифт PT Sans в игру</button>
+          <button class="btn ghost" id="fontRestoreBtn" disabled><span class="i" data-icon="undo"></span>Восстановить оригинальный шрифт</button>
+        </div>
+        <div class="muted small" style="margin-top: 10px;" id="fontStatusMsg">Проверка статуса шрифта…</div>
+      </div>
+    </section>
+
+    <!-- ============ настройки ============ -->
+    <section class="page" id="page-settings">
+      <header class="page-head">
+        <div class="page-head-jp">環境設定 // PREFERENCES</div>
+        <h1>Настройки</h1>
+        <p>Группы вместо длинной ленты. Опасные и редкие параметры — отдельно от ежедневных.</p>
+      </header>
+      <nav class="quiet-settings-nav" role="tablist" aria-label="Разделы настроек">
+        <button type="button" class="active" role="tab" data-settings-tab="interface" aria-controls="settings-interface" aria-selected="true">Интерфейс</button>
+        <button type="button" role="tab" data-settings-tab="files" aria-controls="settings-files" aria-selected="false">Файлы</button>
+        <button type="button" role="tab" data-settings-tab="translation" aria-controls="settings-translation" aria-selected="false">Перевод</button>
+        <button type="button" role="tab" data-settings-tab="performance" aria-controls="settings-performance" aria-selected="false">Производительность</button>
+        <button type="button" role="tab" data-settings-tab="additional" aria-controls="settings-theme" aria-selected="false">Дополнительно</button>
+      </nav>
+      <div class="quiet-settings-grid">
+      <div class="card setting-group" id="settings-files">
+        <div class="settings-section-head"><h2>Файлы и шрифты</h2><p>Где хранятся модели и проекты и какой шрифт внедрять в игры.</p></div>
+        <div class="setting">
+          <div class="grow"><b>Папка данных</b><div class="muted small">Модели (≈10.5 ГБ), кэш переводов и проекты. Удобно вынести на диск, где больше места.</div>
+            <div class="mono small path" id="setDataDir"></div></div>
+          <div class="row gap"><button class="btn ghost" id="setDataReset">По умолчанию</button><button class="btn" id="setDataPick">Изменить…</button></div>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Шрифт с кириллицей</b><div class="muted small">Подключается к игре, если в её шрифте нет русских букв. По умолчанию — встроенный PT Sans.</div>
+            <div class="mono small path" id="setFont"></div></div>
+          <div class="row gap"><button class="btn ghost" id="setFontReset">Встроенный</button><button class="btn" id="setFontPick">Выбрать .ttf…</button></div>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Папки для поиска игр</b><div class="muted small">«Мои игры» находят Steam, GOG, Epic,
+            Ubisoft, itch.io и Game Pass сами. Здесь — папки, где игры лежат просто так (например, D:\Games).</div>
+            <div class="folder-list" id="setLibFolders"></div></div>
+          <div class="row gap"><button class="btn" id="setLibAdd"><span class="i" data-icon="plus"></span>Добавить…</button></div>
+        </div>
+      </div>
+      <div class="card setting-group" id="settings-performance">
+        <div class="settings-section-head"><h2>Окно и производительность</h2><p>Поведение при закрытии и ресурсы для перевода.</p></div>
+        <div class="setting">
+          <div class="grow"><b>Поведение при закрытии окна</b><div class="muted small">Что делать при нажатии на крестик: спрашивать, сворачивать в трей (перевод продолжится) или закрывать программу.</div></div>
+          <select id="setCloseBehavior" class="editor-select" style="min-width: 220px;" aria-label="Поведение при закрытии окна">
+            <option value="ask">Спрашивать</option>
+            <option value="tray">Сворачивать в трей</option>
+            <option value="exit">Закрывать программу</option>
+          </select>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Потоки процессора</b><div class="muted small">Для машинного перевода и нейросети на ПК. 0 — автоматически.</div></div>
+          <input class="num" type="number" min="0" max="64" id="setThreads" aria-label="Потоки процессора">
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Одновременных запросов к облаку</b><div class="muted small">Больше — быстрее, но бесплатные тарифы могут ограничивать частоту запросов.</div></div>
+          <input class="num" type="number" min="1" max="16" id="setParallel" aria-label="Одновременных запросов к облаку">
+        </div>
+      </div>
+      <div class="card setting-group" id="settings-translation">
+        <div class="settings-section-head"><h2>Перевод и автоматизация</h2><p>Память контекста, шрифты, резервные копии и инструменты Ren’Py.</p></div>
+        <div class="setting">
+          <div class="grow"><b>Контекстная память диалогов (Chat History)</b><div class="muted small">Передавать модели историю предыдущих 2–3 реплик сцены для связности диалогов и точного согласования рода.</div></div>
+          <label class="switch"><input type="checkbox" id="setContextMemory" checked role="switch" aria-label="Контекстная память диалогов"><span class="slider"></span></label>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Автоматический инжектор шрифтов (Font Fallback)</b><div class="muted small">Автоматически внедрять кириллический шрифт PT Sans при русификации, предотвращая появление квадратов (□□□).</div></div>
+          <label class="switch"><input type="checkbox" id="setAutoFont" checked role="switch" aria-label="Автоматический инжектор шрифтов"><span class="slider"></span></label>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Резервное копирование сохранений (Save Sentinel)</b><div class="muted small">Автоматически создавать резервную копию файлов сохранений перед русификацией и откатом. Ваши сохранения никогда не пропадут.</div></div>
+          <label class="switch"><input type="checkbox" id="setSaveBackup" checked role="switch" aria-label="Резервное копирование сохранений"><span class="slider"></span></label>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Чит-мод для Ren'Py (Universal Ren'Py Mod RU)</b><div class="muted small">Автоматически внедрять русифицированный чит-мод URM при переводе игр на движке Ren'Py. Меню вызывается по Alt+M прямо в игре (редактор переменных, подсказки к выборам, пропуск сцен).</div></div>
+          <label class="switch"><input type="checkbox" id="setInstallUrm" checked role="switch" aria-label="Чит-мод для Ren'Py"><span class="slider"></span></label>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Профиль производительности LLM (GPU / VRAM)</b><div class="muted small">Управляет параллельными слотами (-np) и размером батча для локальных моделей.</div></div>
+          <select id="setLlmProfile" class="editor-select" style="min-width: 190px;" aria-label="Профиль производительности LLM">
+            <option value="auto">Авто (по VRAM)</option>
+            <option value="eco">Экономный (6–8 ГБ VRAM)</option>
+            <option value="balanced">Баланс (10–12 ГБ VRAM)</option>
+            <option value="turbo">Турбо (16+ ГБ VRAM)</option>
+          </select>
+        </div>
+      </div>
+      <div class="card setting-group" id="settings-interface">
+        <div class="settings-section-head"><h2>Интерфейс и расширенные настройки</h2><p>Кицунэ в боковом меню и собственная модель для опытных пользователей.</p></div>
+        <div class="setting">
+          <div class="grow"><b>Показывать маскота Кицунэ в боковом меню</b><div class="muted small">Отображать подсказки и реакции лисички Кицу в левой панели.</div></div>
+          <label class="switch"><input type="checkbox" id="setShowKitsu" checked role="switch" aria-label="Показывать маскота Кицунэ в боковом меню"><span class="slider"></span></label>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Своя модель GGUF</b><div class="muted small">Для опытных: любая модель llama.cpp вместо выбранного пресета из списка моделей в режиме «Нейросеть на ПК».</div>
+            <div class="mono small path" id="setGguf"></div></div>
+          <div class="row gap"><button class="btn ghost" id="setGgufReset">Не использовать</button><button class="btn" id="setGgufPick">Выбрать…</button></div>
+        </div>
+      </div>
+      </div><!-- /quiet-settings-grid -->
+
+      <!-- карточка: выбор темы оформления -->
+      <div class="card theme-picker-card" id="settings-theme">
+        <div class="row gap between" style="margin-bottom: 8px;">
+          <b>Оформление и цветовая тема</b>
+          <span class="badge-custom">UI Themes</span>
+        </div>
+        <p class="muted small" style="margin-bottom: 14px;">Выберите визуальный стиль для интерфейса Kotodama. Выбранная тема сохраняется автоматически.</p>
+        <div class="theme-grid" id="themePicker" role="radiogroup" aria-label="Тема оформления">
+          <button type="button" class="theme-card" role="radio" aria-checked="false" data-theme="quiet">
+            <div class="theme-preview-box quiet-box">
+              <span class="t-circle bg"></span>
+              <span class="t-circle acc"></span>
+              <span class="t-circle sub"></span>
+            </div>
+            <div class="theme-title">Quiet Studio</div>
+            <div class="theme-desc">Графит и медь, спокойный рабочий интерфейс</div>
+          </button>
+          <button type="button" class="theme-card" role="radio" aria-checked="false" data-theme="fox">
+            <div class="theme-preview-box fox-box">
+              <span class="t-circle bg"></span>
+              <span class="t-circle acc"></span>
+              <span class="t-circle sub"></span>
+            </div>
+            <div class="theme-title">Obsidian Fox</div>
+            <div class="theme-desc">Тёмный обсидиан и пламя кицунэ</div>
+          </button>
+          <button type="button" class="theme-card" role="radio" aria-checked="false" data-theme="sakura">
+            <div class="theme-preview-box sakura-box">
+              <span class="t-circle bg"></span>
+              <span class="t-circle acc"></span>
+              <span class="t-circle sub"></span>
+            </div>
+            <div class="theme-title">Sakura Blossom</div>
+            <div class="theme-desc">Ночной сад и лепестки сакуры</div>
+          </button>
+          <button type="button" class="theme-card" role="radio" aria-checked="false" data-theme="shinjuku">
+            <div class="theme-preview-box shinjuku-box">
+              <span class="t-circle bg"></span>
+              <span class="t-circle acc"></span>
+              <span class="t-circle sub"></span>
+            </div>
+            <div class="theme-title">Neon Shinjuku</div>
+            <div class="theme-desc">Киберпанк: неоновый циан и индиго</div>
+          </button>
+          <button type="button" class="theme-card" role="radio" aria-checked="false" data-theme="emerald">
+            <div class="theme-preview-box emerald-box">
+              <span class="t-circle bg"></span>
+              <span class="t-circle acc"></span>
+              <span class="t-circle sub"></span>
+            </div>
+            <div class="theme-title">Emerald Shrine</div>
+            <div class="theme-desc">Изумрудный нефрит святилища</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="card about">
+        <div class="row gap between">
+          <b>Kotodama (言霊) <span id="aboutVer">5.0</span> <span class="badge-custom">AI Localization Engine</span></b>
+        </div>
+        <p class="muted small">Интеллектуальная система локализации компьютерных игр с нейросетевым переводом (LLM), адаптивными стилями адаптации текста и нативной поддержкой движков RPG Maker (MV/MZ/VX Ace/XP), Ren'Py, Unity, Unreal Engine 4/5, Godot Engine 3/4 и Wolf RPG. Разработка: <b>First_Unknown</b>.</p>
+        <div style="margin-top: 8px; padding: 8px 12px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,140,50,0.25); border-radius: 8px; font-size: 12px; display: flex; justify-content: space-between; align-items: center;">
+          <span>Автор программы: <b>First_Unknown</b></span>
+          <span class="badge" style="font-weight: 700; color: var(--accent);">Kotodama v<span id="aboutVer2">5.0</span></span>
+        </div>
+      </div>
+    </section>
+  </main>
+  </div>
+</div>
+
+<!-- ============ карточка игры ============ -->
+<div class="modal hidden" id="gameModal" role="dialog" aria-modal="true" aria-label="Детали игры">
+  <div class="modal-card game">
+    <button class="modal-x" data-close title="Закрыть" aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="gm-cover" id="gmCover"></div>
+    <div class="gm-body">
+      <div class="gm-header-line">
+        <span class="gm-hud-badge">Детали игры</span>
+      </div>
+      <h2 id="gmTitle"></h2>
+      <div class="gm-path mono small" id="gmPath"></div>
+      <div class="chips" id="gmChips"></div>
+      <div class="gm-state" id="gmState"></div>
+      <div class="export-field hidden" id="gmAesBox" style="margin-bottom: 12px;">
+        <span class="muted small">AES-ключ расшифровки (Unreal / Godot, опционально):</span>
+        <div class="row gap-s" style="margin-top: 4px;">
+          <input type="text" id="gmAesInput" placeholder="0x... или 64 hex-символа" spellcheck="false" style="flex:1; padding:6px 10px; border-radius:6px; background:rgba(0,0,0,0.28); border:1px solid var(--border); color:var(--text); font-family:monospace;" aria-label="AES-ключ расшифровки">
+          <button type="button" class="btn sm" id="gmAesSave">Сохранить</button>
+        </div>
+      </div>
+      
+      <div class="gm-section-title">Действия</div>
+      <div class="gm-actions" id="gmActions"></div>
+      
+      <div class="gm-section-title">Инструменты и файлы</div>
+      <div class="gm-links" id="gmLinks"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ установка архива ============ -->
+<div class="modal hidden" id="importModal" role="dialog" aria-modal="true" aria-label="Установка перевода Kotodama">
+  <div class="modal-card export">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="package"></span></div>
+      <h2>Установка перевода Kotodama</h2>
+      <p id="imInfo"></p>
+    </div>
+    <div class="export-body">
+      <div class="export-field">
+        <span class="muted small">Папка игры</span>
+        <div class="path-pick">
+          <span class="i" data-icon="folder"></span>
+          <span class="mono small grow" id="imGame"></span>
+          <button class="btn ghost sm" id="imPick">Изменить…</button>
+        </div>
+        <span class="small" id="imCheck"></span>
+      </div>
+      <div class="dl hidden" id="imProgress"><div class="bar"><div class="bar-fill"></div></div><div class="dl-text muted"></div></div>
+      <div class="msgs" id="imMsgs"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close>Закрыть</button>
+      <button class="btn primary" id="imGo"><span class="i" data-icon="download"></span>Установить</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ архив-русификатор ============ -->
+<div class="modal hidden" id="exportModal" role="dialog" aria-modal="true" aria-label="Экспорт архива перевода">
+  <div class="modal-card export">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="package"></span></div>
+      <h2>Файл перевода Kotodama</h2>
+      <p>Архив с установщиком для <b id="exportGame"></b>. Отправьте его другу: он распакует архив, запустит
+        «Установить.exe» — и его копия игры станет русской. Программа ему не нужна.</p>
+    </div>
+    <div class="export-body">
+      <div class="export-field">
+        <span class="muted small">Куда сохранить архив</span>
+        <div class="path-pick">
+          <span class="i" data-icon="folder"></span>
+          <span class="mono small grow" id="exportDir"></span>
+          <button class="btn ghost sm" id="exportPick">Изменить…</button>
+        </div>
+      </div>
+      <div class="export-field" style="margin-top: 10px;">
+        <span class="muted small">Автор перевода (указывается в README_RUS.txt):</span>
+        <input type="text" id="exportAuthor" value="First_Unknown" style="padding: 6px 10px; border-radius: 6px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); color: var(--text); width: 100%; box-sizing: border-box; margin-top: 4px;" aria-label="Автор перевода">
+      </div>
+      <label class="switch" style="margin-top: 10px;"><input type="checkbox" id="exportIncFonts" checked role="switch" aria-label="Включить кириллические шрифты PT Sans"><span></span>
+        <div><b>Включить кириллические шрифты PT Sans</b>
+          <div class="muted small">Гарантирует правильное отображение русского текста без квадратов на любом ПК друга.</div></div>
+      </label>
+      <label class="switch"><input type="checkbox" id="exportCredit" checked role="switch" aria-label="Надпись о программе в игре"><span></span>
+        <div><b>Надпись о программе в игре</b>
+          <div class="muted small">Небольшая полупрозрачная строка в главном меню: «Локализация: Kotodama by First_Unknown». Во время игры её нет.</div></div>
+      </label>
+      <div class="dl hidden" id="exportProgress"><div class="bar"><div class="bar-fill"></div></div><div class="dl-text muted"></div></div>
+      <div class="export-done hidden" id="exportDone">
+        <span class="i" data-icon="check-circle"></span>
+        <div class="grow"><b id="exportName"></b><div class="muted small" id="exportMeta"></div></div>
+        <button class="btn ghost sm" id="exportReveal"><span class="i" data-icon="folder-open"></span>Показать</button>
+      </div>
+      <div class="msgs" id="exportMsgs"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close id="exportClose">Закрыть</button>
+      <button class="btn primary" id="exportGo"><span class="i" data-icon="package"></span>Создать архив</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ полнота перевода ============ -->
+<div class="modal hidden" id="previewModal" role="dialog" aria-modal="true" aria-label="Пробный перевод">
+  <div class="modal-card export cov">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="eye"></span></div>
+      <h2>Пробный перевод</h2>
+      <p>Двадцать строк из разных мест игры <b id="pvGame"></b>, переведённые выбранным способом, — чтобы оценить
+        качество до полного перевода. Игра не меняется, а переведённое запомнится.</p>
+    </div>
+    <div class="export-body">
+      <div class="dl hidden" id="pvProgress"><div class="bar indeterminate"><div class="bar-fill"></div></div><div class="dl-text muted"></div></div>
+      <div id="pvBody" class="cov-body"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close>Закрыть</button>
+      <button class="btn" id="pvAgain"><span class="i" data-icon="refresh"></span>Другие строки</button>
+      <button class="btn primary" id="pvGo"><span class="i" data-icon="play"></span>Русифицировать</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="covModal" role="dialog" aria-modal="true" aria-label="Полнота перевода">
+  <div class="modal-card export cov">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="search"></span></div>
+      <h2>Полнота перевода</h2>
+      <p>Что игра <b id="covGame"></b> показала на экране, а при русификации найдено не было. Такие строки
+        переводятся на лету, входят в архив-русификатор и при следующей русификации — в основной словарь.
+        Проверка находит, где каждая лежит в файлах игры.</p>
+    </div>
+    <div class="export-body">
+      <div class="dl hidden" id="covProgress"><div class="bar indeterminate"><div class="bar-fill"></div></div><div class="dl-text muted"></div></div>
+      <div id="covBody" class="cov-body"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost hidden" id="covOpen"><span class="i" data-icon="copy"></span>Открыть отчёт</button>
+      <button class="btn ghost" data-close>Закрыть</button>
+      <button class="btn primary" id="covGo"><span class="i" data-icon="search"></span>Проверить</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ подтверждение ============ -->
+<div class="modal hidden" id="confirmModal" role="dialog" aria-modal="true" aria-label="Подтверждение">
+  <div class="modal-card confirm">
+    <h2 id="confirmTitle"></h2>
+    <p class="muted" id="confirmText"></p>
+    <div class="row gap end">
+      <button class="btn ghost" data-close>Отмена</button>
+      <button class="btn primary" id="confirmOk">Да</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="choiceModal" role="dialog" aria-modal="true" aria-label="Выбор варианта">
+  <div class="modal-card confirm">
+    <h2 id="choiceTitle"></h2>
+    <p class="muted" id="choiceText"></p>
+    <div class="row gap end">
+      <button class="btn ghost" data-close>Отмена</button>
+      <button class="btn" id="choiceAlt"></button>
+      <button class="btn primary" id="choiceMain"></button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ закрытие окна: трей или выход ============ -->
+<div class="modal hidden" id="trayCloseModal" role="dialog" aria-modal="true" aria-label="Закрытие Kotodama">
+  <div class="modal-card confirm">
+    <h2>Закрыть Kotodama?</h2>
+    <p class="muted">Можно свернуть программу в системный трей — перевод и загрузки продолжатся, а вернуться можно по значку в трее. Или закрыть программу полностью.</p>
+    <p class="muted small hidden" id="trayCloseRunning"></p>
+    <label style="display:flex;align-items:center;gap:8px;margin:10px 0 4px;cursor:pointer;">
+      <input type="checkbox" id="trayCloseRemember"> <span>Запомнить выбор</span>
+    </label>
+    <div class="row gap end">
+      <button class="btn ghost" id="trayCloseCancel" data-close>Отмена</button>
+      <button class="btn ghost" id="trayCloseExit">Закрыть программу</button>
+      <button class="btn primary" id="trayCloseTray">Свернуть в трей</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ меню выбора режима запуска ============ -->
+<div class="modal hidden" id="startActionModal" role="dialog" aria-modal="true" aria-label="Запуск перевода">
+  <div class="modal-card start-action-modal">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="play"></span></div>
+      <div class="grow">
+        <h2 id="startActionTitle">Начать перевод</h2>
+        <p id="startActionSub">Выберите режим запуска перевода.</p>
+      </div>
+    </div>
+    <div class="start-action-stats hidden" id="startActionStats"></div>
+    <div class="start-action-list" id="startActionList"></div>
+    <div class="row gap end">
+      <button type="button" class="btn ghost" data-close>Отмена</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ уточнение непереведённого ============ -->
+<div class="modal hidden" id="untranslatedModal" role="dialog" aria-modal="true" aria-label="Непереведённые строки">
+  <div class="modal-card export cov untrans-modal-card">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="edit"></span></div>
+      <div class="grow">
+        <h2>Уточнение перевода</h2>
+        <p id="untranslatedSub">Строки, пропущенные при русификации. Введите свой перевод — он мгновенно запишется в игру.</p>
+      </div>
+      <div class="untrans-stats" id="untransStats">
+        <span class="chip" id="untransStatTotal">Всего: 0</span>
+        <span class="chip accent" id="untransStatFilled">Переведено: 0</span>
+      </div>
+    </div>
+    <div class="untrans-toolbar">
+      <div class="search grow">
+        <span class="i" data-icon="search"></span>
+        <input id="untransSearch" type="text" placeholder="Быстрый поиск по оригинальному тексту..." spellcheck="false" aria-label="Поиск по непереведённым строкам">
+      </div>
+      <button class="btn ghost sm" id="untransFillOrig" title="Заполнить пустые поля оригинальным текстом"><span class="i" data-icon="copy"></span>Оригиналы во все пустые</button>
+    </div>
+    <div class="export-body untrans-body" id="untranslatedScroll">
+      <div id="untranslatedList"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close>Отмена</button>
+      <button class="btn primary" id="untranslatedSave"><span class="i" data-icon="check"></span>Сохранить и применить к игре <span class="hotkey-hint">(Ctrl+Enter)</span></button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ имена и пол персонажей ============ -->
+<div class="modal hidden" id="charactersModal" role="dialog" aria-modal="true" aria-label="Персонажи и глоссарий">
+  <div class="modal-card export cov untrans-modal-card">
+    <button class="modal-x" data-close aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="gamepad"></span></div>
+      <div class="grow">
+        <h2>Имена и пол персонажей</h2>
+        <p id="charModalSub">Настройка перевода имён персонажей, терминов и согласование рода (мужской / женский) в репликах.</p>
+      </div>
+    </div>
+    <div class="char-tabs" style="display: flex; gap: 8px; padding: 10px 20px 0; background: rgba(0, 0, 0, 0.2);">
+      <button class="filter active" data-chartab="names" id="tabNamesBtn">Имена и термины (<span id="charCount">0</span>)</button>
+      <button class="filter" data-chartab="dialogues" id="tabDiagBtn">Реплики персонажей (<span id="charDiagCount">0</span>)</button>
+    </div>
+    <div class="untrans-toolbar">
+      <div class="search grow">
+        <span class="i" data-icon="search"></span>
+        <input id="charSearch" type="text" placeholder="Быстрый поиск по имени или фразе..." spellcheck="false" aria-label="Поиск по персонажам">
+      </div>
+      <div class="row gap" id="charActionTools">
+        <button class="btn ghost sm" id="charAutoGenderFem" title="Сменить окончания прошедшего времени на женский род (пошла, сказала, была)">Женский род</button>
+        <button class="btn ghost sm" id="charAutoGenderMasc" title="Сменить окончания прошедшего времени на мужской род (пошел, сказал, был)">Мужской род</button>
+      </div>
+    </div>
+    <div class="export-body untrans-body" id="charactersBody">
+      <div id="charactersNamesList"></div>
+      <div id="charactersDialoguesList" class="hidden"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close>Отмена</button>
+      <button class="btn primary" id="charactersSave"><span class="i" data-icon="check"></span>Сохранить и применить к игре <span class="hotkey-hint">(Ctrl+Enter)</span></button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ СКАНИРОВАНИЕ ЛОРА И ИМЁН ПЕРСОНАЖЕЙ ============ -->
+<div class="modal hidden" id="loreScanModal" role="dialog" aria-modal="true" aria-label="Сканирование лора">
+  <div class="modal-card export cov untrans-modal-card">
+    <button class="modal-x" data-close title="Закрыть" aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="users"></span></div>
+      <div class="grow">
+        <h2>Сканер лора и имён персонажей</h2>
+        <p>Автоматическое извлечение спикеров, титулов и локаций. Утвердите перевод имён перед запуском, чтобы нейросеть переводила их единообразно во всех диалогах.</p>
+      </div>
+    </div>
+    <div class="untrans-toolbar">
+      <div class="search grow">
+        <span class="i" data-icon="search"></span>
+        <input id="loreSearch" type="text" placeholder="Поиск по оригинальному имени или переводу..." spellcheck="false" aria-label="Поиск по лору">
+      </div>
+      <div class="row gap">
+        <button class="btn ghost sm" id="loreSelectAll">Выбрать все</button>
+        <button class="btn ghost sm" id="loreDeselectAll">Снять выбор</button>
+      </div>
+    </div>
+    <div class="export-body untrans-body" id="loreBody" style="max-height: 52vh; overflow-y: auto;">
+      <div id="loreLoading" class="hidden" style="text-align: center; padding: 40px; color: var(--muted);">
+        <div class="bar indeterminate" style="max-width: 300px; margin: 0 auto 12px;"><div class="bar-fill"></div></div>
+        <span>Сканирование базы реплик и персонажей игры…</span>
+      </div>
+      <div id="loreEmpty" class="hidden" style="text-align: center; padding: 40px; color: var(--muted);">
+        Персонажи и спикеры не найдены. Сначала откройте игру в программе или запустите пробный перевод.
+      </div>
+      <div id="loreList" style="display: flex; flex-direction: column; gap: 8px;"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close>Отмена</button>
+      <button class="btn primary" id="loreApplyBtn"><span class="i" data-icon="check"></span>Добавить в глоссарий (<span id="loreSelectedCount">0</span>)</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ЛОКАЛИЗАТОР ГРАФИКИ И UI КНОПОК ============ -->
+<div class="modal hidden" id="imageLocalizerModal" role="dialog" aria-modal="true" aria-label="Локализация графики интерфейса">
+  <div class="modal-card export cov untrans-modal-card">
+    <button class="modal-x" data-close title="Закрыть" aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="image"></span></div>
+      <div class="grow">
+        <h2>Локализатор графики и кнопок UI</h2>
+        <p>Автоматический поиск текстур кнопок меню (Start, Load, Save, Options, Quit...) и замена на русский язык с сохранением оригинальных пропорций и шрифтом PT Sans.</p>
+      </div>
+    </div>
+    <div class="untrans-toolbar">
+      <div class="search grow">
+        <span class="i" data-icon="search"></span>
+        <input id="imgLocSearch" type="text" placeholder="Поиск по имени файла или ключевому слову..." spellcheck="false" aria-label="Поиск по графике и кнопкам">
+      </div>
+      <div class="row gap">
+        <button class="btn ghost sm" id="imgLocRefreshBtn"><span class="i" data-icon="refresh"></span>Обновить скан</button>
+        <button class="btn ghost sm danger" id="imgLocRestoreBtn" title="Вернуть исходные английские изображения из папки бэкапа"><span class="i" data-icon="undo"></span>Восстановить оригиналы</button>
+      </div>
+    </div>
+    <div class="export-body untrans-body" id="imgLocBody" style="max-height: 52vh; overflow-y: auto;">
+      <div id="imgLocLoading" class="hidden" style="text-align: center; padding: 40px; color: var(--muted);">
+        <div class="bar indeterminate" style="max-width: 300px; margin: 0 auto 12px;"><div class="bar-fill"></div></div>
+        <span>Поиск графических кнопок в папках игры…</span>
+      </div>
+      <div id="imgLocEmpty" class="hidden" style="text-align: center; padding: 40px; color: var(--muted);">
+        Графических кнопок меню с текстом на латинице не найдено (или игра хранит текстуры в зашифрованных архивах).
+      </div>
+      <div id="imgLocList" style="display: flex; flex-direction: column; gap: 8px;"></div>
+    </div>
+    <div class="row gap end export-foot">
+      <button class="btn ghost" data-close>Закрыть</button>
+      <button class="btn primary" id="imgLocApplyBtn"><span class="i" data-icon="check"></span>Локализовать выбранные кнопки (<span id="imgLocSelectedCount">0</span>)</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ПАМЯТЬ ПЕРЕВОДОВ (TM MANAGER) ============ -->
+<div class="modal hidden" id="tmManagerModal" role="dialog" aria-modal="true" aria-label="Память переводов">
+  <div class="modal-card export cov untrans-modal-card" style="max-width: 920px;">
+    <button class="modal-x" data-close title="Закрыть" aria-label="Закрыть"><span class="i" data-icon="x"></span></button>
+    <div class="export-hero">
+      <div class="export-badge"><span class="i" data-icon="database"></span></div>
+      <div class="grow">
+        <h2>Память переводов (Translation Memory)</h2>
+        <p id="tmStatsSummary">Поиск, правка и выборочная очистка сохранённых переводов в базе SQLite.</p>
+      </div>
+    </div>
+    <div class="untrans-toolbar">
+      <div class="search grow">
+        <span class="i" data-icon="search"></span>
+        <input id="tmSearchInput" type="text" placeholder="Поиск по оригиналу или переводу..." spellcheck="false" aria-label="Поиск по памяти переводов">
+      </div>
+      <select id="tmNsFilter" class="editor-select" style="max-width: 240px;" aria-label="Пространство имён памяти переводов">
+        <option value="all">Все пространства (namespaces)</option>
+      </select>
+      <button class="btn ghost sm danger" id="tmClearNsBtn" title="Удалить записи выбранного namespace">Очистить выбранное</button>
+    </div>
+    <div class="export-body untrans-body" id="tmTableBody" style="max-height: 52vh; overflow-y: auto;"></div>
+    <div class="row gap between export-foot">
+      <div class="row gap-s" id="tmPager">
+        <button type="button" class="btn ghost sm" id="tmPrevBtn" disabled>← Пред.</button>
+        <span class="muted small" id="tmPageInfo">Стр. 1</span>
+        <button type="button" class="btn ghost sm" id="tmNextBtn" disabled>След. →</button>
+      </div>
+      <button class="btn ghost" data-close>Закрыть</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ПАЛИТРА КОМАНД (CTRL+K) ============ -->
+<div class="modal hidden" id="cmdPaletteModal" role="dialog" aria-modal="true" aria-label="Командная палитра">
+  <div class="modal-card" style="width: 600px; max-width: 92vw; padding: 14px;">
+    <div class="search" style="margin-bottom: 10px;">
+      <span class="i" data-icon="search"></span>
+      <input id="cmdPaletteInput" type="text" placeholder="Поиск игры, строки редактора, термина глоссария или команды..." spellcheck="false" aria-label="Поиск по игре, строке, термину или команде">
+      <span class="kbd-shortcut">Esc</span>
+    </div>
+    <div id="cmdPaletteList" style="max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;"></div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="tauri-bridge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

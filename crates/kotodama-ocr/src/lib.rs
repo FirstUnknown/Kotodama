@@ -1,0 +1,408 @@
+pub mod capture;
+pub mod overlay;
+pub mod win_ocr;
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::capture::{capture_window_bgra, frame_diff_ratio, get_foreground_window_info};
+use crate::overlay::{OverlayVisualState, Win32OverlayHandle};
+use crate::win_ocr::{check_english_ocr_available, recognize_bgra_frame};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrStatus {
+    pub running: bool,
+    pub ocr_ready: bool,
+    pub models_present: bool,
+}
+
+pub fn check_ocr_assets(resources_dir: &Path) -> OcrStatus {
+    let ocr_dir = resources_dir.join("ocr");
+    let models_present = ocr_dir.join("det_ppocrv5_mobile.onnx").is_file()
+        && ocr_dir.join("rec_en_ppocrv5_mobile.onnx").is_file()
+        && ocr_dir.join("rec_eslav_ppocrv5_mobile.onnx").is_file();
+    OcrStatus {
+        running: false,
+        ocr_ready: models_present || check_english_ocr_available(),
+        models_present,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePhrase {
+    pub src: String,
+    pub tr: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveGameInfo {
+    pub title: String,
+    pub exe: String,
+    pub reason: String,
+    pub region: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveSpeedStats {
+    pub ocr_ms: u64,
+    pub translate_ms: u64,
+    pub shown_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveRuntimeSnapshot {
+    pub windows: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub count: usize,
+    pub capture: String,
+    pub capture_excluded: bool,
+    pub verify_ru: bool,
+    pub game: Option<LiveGameInfo>,
+    pub last_game: Option<LiveGameInfo>,
+    pub busy_hotkeys: Vec<String>,
+    pub speed: LiveSpeedStats,
+    pub recent: Vec<LivePhrase>,
+    pub ocr_ok: bool,
+    pub ocr_name: String,
+    pub ocr_code: Option<String>,
+}
+
+impl Default for LiveRuntimeSnapshot {
+    fn default() -> Self {
+        let ocr_ok = check_english_ocr_available();
+        Self {
+            windows: cfg!(target_os = "windows"),
+            running: false,
+            paused: false,
+            count: 0,
+            capture: "window".into(),
+            capture_excluded: true,
+            verify_ru: false,
+            game: None,
+            last_game: None,
+            busy_hotkeys: Vec::new(),
+            speed: LiveSpeedStats::default(),
+            recent: Vec::new(),
+            ocr_ok,
+            ocr_name: "windows_ocr".into(),
+            ocr_code: if ocr_ok { None } else { Some("no_language".into()) },
+        }
+    }
+}
+
+pub type LiveTranslateFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+pub struct LiveOverlayController {
+    pub snapshot: Arc<Mutex<LiveRuntimeSnapshot>>,
+    pub visual: Arc<Mutex<OverlayVisualState>>,
+    stop_flag: Mutex<Arc<AtomicBool>>,
+    force_now_flag: Arc<AtomicBool>,
+    overlay_handle: Mutex<Option<Win32OverlayHandle>>,
+}
+
+impl Default for LiveOverlayController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveOverlayController {
+    pub fn new() -> Self {
+        Self {
+            snapshot: Arc::new(Mutex::new(LiveRuntimeSnapshot::default())),
+            visual: Arc::new(Mutex::new(OverlayVisualState::default())),
+            stop_flag: Mutex::new(Arc::new(AtomicBool::new(true))),
+            force_now_flag: Arc::new(AtomicBool::new(false)),
+            overlay_handle: Mutex::new(None),
+        }
+    }
+
+    pub fn update_visual_prefs(&self, opacity: f64, font_scale: f64) {
+        if let Ok(mut vis) = self.visual.lock() {
+            vis.opacity = opacity;
+            vis.font_scale = font_scale;
+        }
+        if let Ok(guard) = self.overlay_handle.lock()
+            && let Some(ref h) = *guard
+        {
+            h.notify_update();
+        }
+    }
+
+    pub fn start(&self, interval_sec: f64, opacity: f64, font_scale: f64, translator: LiveTranslateFn) {
+        self.stop();
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.stop_flag.lock() {
+            *guard = stop.clone();
+        }
+
+        {
+            let mut vis = self.visual.lock().expect("visual lock");
+            vis.opacity = opacity;
+            vis.font_scale = font_scale;
+            vis.visible = false;
+            vis.text.clear();
+        }
+
+        let snap_ref = self.snapshot.clone();
+        let vis_ref = self.visual.clone();
+        let force_now_hk = self.force_now_flag.clone();
+        let hwnd_cell = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hwnd_cb = hwnd_cell.clone();
+        let handle = Win32OverlayHandle::spawn(
+            self.visual.clone(),
+            Arc::new(move |hk_id| match hk_id {
+                1 => {
+                    if let Ok(mut st) = snap_ref.lock() {
+                        st.paused = !st.paused;
+                        if let Ok(mut vis) = vis_ref.lock() {
+                            vis.visible = !st.paused && !vis.text.is_empty();
+                        }
+                    }
+                    let raw = hwnd_cb.load(Ordering::SeqCst);
+                    if raw != 0 {
+                        unsafe {
+                            let hwnd = windows::Win32::Foundation::HWND(raw as *mut _);
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                                windows::Win32::Foundation::WPARAM(0),
+                                windows::Win32::Foundation::LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                2 => {
+                    force_now_hk.store(true, Ordering::SeqCst);
+                }
+                3 => {
+                    if let Ok(mut st) = snap_ref.lock()
+                        && let Some(ref mut g) = st.game
+                    {
+                        g.region = None;
+                    }
+                }
+                _ => {}
+            }),
+        );
+        hwnd_cell.store(handle.hwnd_raw, Ordering::SeqCst);
+
+        {
+            let mut st = self.snapshot.lock().expect("snap lock");
+            st.running = true;
+            st.paused = false;
+            st.capture_excluded = handle.capture_excluded;
+            st.busy_hotkeys = handle.busy_hotkeys.clone();
+            st.ocr_ok = check_english_ocr_available();
+            st.ocr_code = if st.ocr_ok { None } else { Some("no_language".into()) };
+        }
+
+        let self_hwnd = handle.hwnd_raw;
+        *self.overlay_handle.lock().expect("overlay handle lock") = Some(handle);
+
+        let force_now = self.force_now_flag.clone();
+        let snapshot = self.snapshot.clone();
+        let visual = self.visual.clone();
+        let poll_ms = (interval_sec.clamp(0.25, 3.0) * 1000.0) as u64;
+
+        tokio::spawn(async move {
+            let mut prev_bytes: Vec<u8> = Vec::new();
+            let mut last_ocr_text = String::new();
+            let mut recent_q: VecDeque<LivePhrase> = VecDeque::with_capacity(16);
+
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let paused = snapshot.lock().map(|s| s.paused).unwrap_or(false);
+                if paused {
+                    continue;
+                }
+
+                let Some(fg) = get_foreground_window_info() else {
+                    continue;
+                };
+                if fg.title.contains("Kotodama")
+                    || fg.exe_name.eq_ignore_ascii_case("kotodama-app.exe")
+                    || fg.exe_name.eq_ignore_ascii_case("kotodama.exe")
+                {
+                    if let Ok(mut s) = snapshot.lock() {
+                        s.game = None;
+                    }
+                    continue;
+                }
+
+                let region = snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.game.as_ref().and_then(|g| g.region));
+
+                {
+                    if let Ok(mut s) = snapshot.lock() {
+                        let info = LiveGameInfo {
+                            title: fg.title.clone(),
+                            exe: fg.exe_name.clone(),
+                            reason: "окно на переднем плане".into(),
+                            region,
+                        };
+                        s.game = Some(info.clone());
+                        s.last_game = Some(info);
+                    }
+                }
+
+                let hwnd_val = fg.hwnd;
+                let cap_res = tokio::task::spawn_blocking(move || {
+                    capture_window_bgra(hwnd_val, region)
+                })
+                .await
+                .ok();
+                let Some(Ok(frame)) = cap_res else {
+                    continue;
+                };
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let forced = force_now.swap(false, Ordering::SeqCst);
+                if !forced && frame_diff_ratio(&prev_bytes, &frame.bytes) < 0.015 {
+                    continue;
+                }
+                let candidate_bytes = frame.bytes.clone();
+
+                let frame_start = Instant::now();
+                let ocr_res = tokio::task::spawn_blocking(move || recognize_bgra_frame(&frame))
+                    .await
+                    .ok();
+                let Some(Ok(ocr_out)) = ocr_res else {
+                    continue;
+                };
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                if !forced && ocr_out.text == last_ocr_text {
+                    prev_bytes = candidate_bytes;
+                    continue;
+                }
+
+                let tr_start = Instant::now();
+                let tr_res = {
+                    let translator = translator.clone();
+                    let src_text = ocr_out.text.clone();
+                    tokio::task::spawn_blocking(move || translator(&src_text))
+                        .await
+                        .ok()
+                };
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                if let Some(Ok(tr)) = tr_res
+                    && !tr.trim().is_empty()
+                {
+                    prev_bytes = candidate_bytes;
+                    last_ocr_text = ocr_out.text.clone();
+
+                    let tr_ms = tr_start.elapsed().as_millis() as u64;
+                    let shown_ms = frame_start.elapsed().as_millis() as u64;
+
+                    recent_q.push_front(LivePhrase {
+                        src: ocr_out.text.clone(),
+                        tr: tr.clone(),
+                    });
+                    while recent_q.len() > 12 {
+                        recent_q.pop_back();
+                    }
+
+                    if let Ok(mut vis) = visual.lock() {
+                        vis.text = tr.clone();
+                        vis.visible = true;
+                        vis.target_rect = fg.rect;
+                    }
+                    if self_hwnd != 0 {
+                        unsafe {
+                            let hwnd = windows::Win32::Foundation::HWND(self_hwnd as *mut _);
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                                windows::Win32::Foundation::WPARAM(0),
+                                windows::Win32::Foundation::LPARAM(0),
+                            );
+                        }
+                    }
+
+                    if let Ok(mut st) = snapshot.lock() {
+                        st.count += 1;
+                        st.speed = LiveSpeedStats {
+                            ocr_ms: ocr_out.ocr_ms,
+                            translate_ms: tr_ms,
+                            shown_ms,
+                        };
+                        st.recent = recent_q.iter().cloned().collect();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn stop(&self) {
+        if let Ok(guard) = self.stop_flag.lock() {
+            guard.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut guard) = self.overlay_handle.lock()
+            && let Some(h) = guard.take()
+        {
+            h.close();
+        }
+        if let Ok(mut vis) = self.visual.lock() {
+            vis.visible = false;
+            vis.text.clear();
+        }
+        if let Ok(mut st) = self.snapshot.lock() {
+            st.running = false;
+            st.game = None;
+        }
+    }
+
+    pub fn command(&self, cmd: &str) -> Result<(), String> {
+        let is_running = self.snapshot.lock().map(|s| s.running).unwrap_or(false);
+        if !is_running {
+            return Err("Живой перевод не запущен".into());
+        }
+        match cmd {
+            "toggle" => {
+                if let Ok(mut st) = self.snapshot.lock() {
+                    st.paused = !st.paused;
+                    if let Ok(mut vis) = self.visual.lock() {
+                        vis.visible = !st.paused && !vis.text.is_empty();
+                    }
+                }
+                if let Ok(guard) = self.overlay_handle.lock()
+                    && let Some(ref h) = *guard
+                {
+                    h.notify_update();
+                }
+            }
+            "now" => {
+                self.force_now_flag.store(true, Ordering::SeqCst);
+            }
+            "region_clear" => {
+                if let Ok(mut st) = self.snapshot.lock()
+                    && let Some(ref mut g) = st.game
+                {
+                    g.region = None;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

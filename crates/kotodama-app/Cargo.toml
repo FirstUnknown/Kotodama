@@ -1,0 +1,29 @@
+[package]
+name = "kotodama-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+chrono.workspace = true
+csv.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+kotodama-core = { path = "../kotodama-core" }
+kotodama-tm = { path = "../kotodama-tm" }
+kotodama-engines = { path = "../kotodama-engines" }
+kotodama-llm = { path = "../kotodama-llm" }
+kotodama-mt = { path = "../kotodama-mt" }
+kotodama-ocr = { path = "../kotodama-ocr" }

@@ -1,0 +1,11 @@
+[package]
+name = "kotodama-mt"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ort.workspace = true
+serde.workspace = true
+serde_json.workspace = true
