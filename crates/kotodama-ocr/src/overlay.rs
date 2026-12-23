@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -5,19 +6,20 @@ use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT, TRANSPARENT,
+    FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE,
+    DT_WORDBREAK, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG,
-    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_PAINT,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SW_HIDE,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_KOTO_UPDATE: u32 = WM_APP + 1;
@@ -134,6 +136,265 @@ fn key_label(key: u32) -> String {
         0x25 => "Left".into(),
         0x27 => "Right".into(),
         _ => format!("VK_{key:02X}"),
+    }
+}
+
+pub type RegionCallback = Arc<dyn Fn(Option<[f64; 4]>) + Send + Sync>;
+
+struct RegionPickState {
+    dragging: bool,
+    start: (i32, i32),
+    current: (i32, i32),
+    callback: Option<RegionCallback>,
+}
+
+static REGION_PICK: Mutex<Option<RegionPickState>> = Mutex::new(None);
+static REGION_PICK_BUSY: AtomicBool = AtomicBool::new(false);
+static REGION_PICK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn normalized_region(
+    start: (i32, i32),
+    end: (i32, i32),
+    width: i32,
+    height: i32,
+) -> Option<[f64; 4]> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let left = start.0.min(end.0).clamp(0, width);
+    let right = start.0.max(end.0).clamp(0, width);
+    let top = start.1.min(end.1).clamp(0, height);
+    let bottom = start.1.max(end.1).clamp(0, height);
+    if right - left < 8 || bottom - top < 8 {
+        return None;
+    }
+    Some([
+        left as f64 / width as f64,
+        top as f64 / height as f64,
+        (right - left) as f64 / width as f64,
+        (bottom - top) as f64 / height as f64,
+    ])
+}
+
+fn finish_region_pick(region: Option<[f64; 4]>) {
+    let callback = REGION_PICK
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .and_then(|state| state.callback);
+    if let Some(callback) = callback {
+        callback(region);
+    }
+}
+
+pub fn spawn_region_picker(target: [i32; 4], on_done: RegionCallback) -> Result<(), String> {
+    let (left, top, right, bottom) = (target[0], target[1], target[2], target[3]);
+    let width = right - left;
+    let height = bottom - top;
+    if width < 120 || height < 80 {
+        return Err("Окно для выбора области не найдено".into());
+    }
+    if REGION_PICK_BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Выделение области уже открыто".into());
+    }
+    if let Ok(mut guard) = REGION_PICK.lock() {
+        *guard = Some(RegionPickState {
+            dragging: false,
+            start: (0, 0),
+            current: (0, 0),
+            callback: Some(on_done),
+        });
+    } else {
+        REGION_PICK_BUSY.store(false, Ordering::SeqCst);
+        return Err("Не удалось открыть выбор области".into());
+    }
+
+    let _ = thread::spawn(move || unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls_name = w!("KotodamaRegionPickerWnd");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(region_picker_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls_name,
+            w!("Kotodama region picker"),
+            WS_POPUP,
+            left,
+            top,
+            width,
+            height,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        if hwnd.0.is_null() {
+            finish_region_pick(None);
+            REGION_PICK_BUSY.store(false, Ordering::SeqCst);
+            return;
+        }
+        REGION_PICK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        REGION_PICK_HWND.store(0, Ordering::SeqCst);
+        REGION_PICK_BUSY.store(false, Ordering::SeqCst);
+        finish_region_pick(None);
+    });
+    Ok(())
+}
+
+pub fn cancel_region_picker() {
+    let raw = REGION_PICK_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let hwnd = HWND(raw as *mut _);
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn region_picker_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let cursor = || {
+        let x = (lparam.0 & 0xffff) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+        (x, y)
+    };
+
+    match msg {
+        WM_LBUTTONDOWN => {
+            let (x, y) = cursor();
+            if let Ok(mut guard) = REGION_PICK.lock()
+                && let Some(state) = guard.as_mut()
+            {
+                state.start = (x, y);
+                state.current = (x, y);
+                state.dragging = true;
+                let _ = unsafe { SetCapture(hwnd) };
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = cursor();
+            if let Ok(mut guard) = REGION_PICK.lock()
+                && let Some(state) = guard.as_mut()
+                && state.dragging
+            {
+                state.current = (x, y);
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = cursor();
+            let mut region = None;
+            if let Ok(mut guard) = REGION_PICK.lock()
+                && let Some(state) = guard.as_mut()
+                && state.dragging
+            {
+                state.dragging = false;
+                state.current = (x, y);
+                let mut rc = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
+                    region = normalized_region(state.start, state.current, rc.right, rc.bottom);
+                }
+            }
+            let _ = unsafe { ReleaseCapture() };
+            if let Some(region) = region {
+                finish_region_pick(Some(region));
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN | WM_CLOSE => {
+            finish_region_pick(None);
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let brush = unsafe { CreateSolidBrush(COLORREF(0x00181310)) };
+            unsafe { FillRect(hdc, &rc, brush) };
+            let _ = unsafe { DeleteObject(brush) };
+
+            if let Ok(guard) = REGION_PICK.lock()
+                && let Some(state) = guard.as_ref()
+            {
+                let font = unsafe {
+                    CreateFontW(-18, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"))
+                };
+                let old_font = unsafe { SelectObject(hdc, font) };
+                let _ = unsafe { SetBkMode(hdc, TRANSPARENT) };
+                let _ = unsafe { SetTextColor(hdc, COLORREF(0x00F6F2EE)) };
+                let mut hint: Vec<u16> =
+                    "Выделите область с текстом  ·  правый клик — отмена".encode_utf16().collect();
+                let mut hint_rc = RECT {
+                    left: 0,
+                    top: 24,
+                    right: rc.right,
+                    bottom: 64,
+                };
+                let _ = unsafe { DrawTextW(hdc, &mut hint, &mut hint_rc, DT_CENTER | DT_SINGLELINE) };
+                let _ = unsafe { SelectObject(hdc, old_font) };
+                let _ = unsafe { DeleteObject(font) };
+
+                if state.dragging {
+                    let left = state.start.0.min(state.current.0).clamp(0, rc.right);
+                    let right = state.start.0.max(state.current.0).clamp(0, rc.right);
+                    let top = state.start.1.min(state.current.1).clamp(0, rc.bottom);
+                    let bottom = state.start.1.max(state.current.1).clamp(0, rc.bottom);
+                    let select_brush = unsafe { CreateSolidBrush(COLORREF(0x006CA3DD)) };
+                    for inset in 0..2 {
+                        let sel = RECT {
+                            left: left + inset,
+                            top: top + inset,
+                            right: right - inset,
+                            bottom: bottom - inset,
+                        };
+                        if sel.right > sel.left && sel.bottom > sel.top {
+                            let _ = unsafe { FrameRect(hdc, &sel, select_brush) };
+                        }
+                    }
+                    let _ = unsafe { DeleteObject(select_brush) };
+                }
+            }
+            let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -424,5 +685,16 @@ mod tests {
         assert!(Hotkey::parse("T").is_err());
         assert!(Hotkey::parse("Alt+Foo").is_err());
         assert!(Hotkey::parse("Alt+Ctrl").is_err());
+    }
+
+    #[test]
+    fn region_selection_normalizes_and_clamps() {
+        let r = normalized_region((800, 600), (400, 300), 1600, 1200).unwrap();
+        assert_eq!(r, [0.25, 0.25, 0.25, 0.25]);
+        assert_eq!(
+            normalized_region((-100, -50), (2000, 3000), 1600, 1200).unwrap(),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        assert!(normalized_region((10, 10), (12, 12), 1600, 1200).is_none());
     }
 }

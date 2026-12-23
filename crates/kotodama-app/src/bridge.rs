@@ -253,6 +253,7 @@ pub async fn api_dispatch(
                 "game": snap.game,
                 "last_game": snap.last_game,
                 "busy_hotkeys": snap.busy_hotkeys,
+                "panel_collapsed": state.live_overlay.panel_collapsed(),
                 "speed": snap.speed,
                 "recent": snap.recent,
                 "ocr": {
@@ -343,6 +344,20 @@ pub async fn api_dispatch(
             let mut st = state.settings.lock().expect("settings lock");
             st.live_autostart = enabled;
             let _ = st.save(&state.paths.settings_path());
+            json!({ "ok": true })
+        }
+        "overlay_panel_ready" => {
+            state.live_overlay.set_panel_ready();
+            json!({ "ok": true })
+        }
+        "overlay_panel_collapse" => {
+            let collapsed = arg_bool(&args, 0, false);
+            state.live_overlay.set_panel_collapsed(collapsed);
+            json!({ "ok": true, "collapsed": collapsed })
+        }
+        "overlay_panel_open_settings" => {
+            crate::show_main_window(&app);
+            emit_event(&app, json!({ "type": "live_settings" }));
             json!({ "ok": true })
         }
         "models_overview" => handle_models_overview(&state),

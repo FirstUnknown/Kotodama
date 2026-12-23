@@ -12,7 +12,10 @@ use kotodama_llm::{AgeRating, LlmClient, LlamaServerProcess};
 use kotodama_ocr::LiveOverlayController;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{
+    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, RunEvent, Size, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 
 pub struct AppState {
     pub paths: KotodamaPaths,
@@ -82,6 +85,47 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+fn spawn_live_panel_sync(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last: Option<([i32; 4], bool)> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let Some(panel) = app.get_webview_window("live-panel") else {
+                break;
+            };
+            let state = app.state::<AppState>();
+            let (running, game_rect) = {
+                let snap = state.live_overlay.snapshot.lock().expect("snap lock");
+                (snap.running, snap.game.as_ref().map(|g| g.rect))
+            };
+            let ready = state.live_overlay.panel_ready();
+            let collapsed = state.live_overlay.panel_collapsed();
+            let placement = if running && ready { game_rect } else { None };
+            let key = placement.map(|rect| (rect, collapsed));
+            if key == last {
+                continue;
+            }
+            last = key;
+
+            if let Some(rect) = placement {
+                let scale = panel.scale_factor().unwrap_or(1.0);
+                let (logical_w, logical_h) = if collapsed { (232.0, 48.0) } else { (360.0, 378.0) };
+                let w = (logical_w * scale).round() as i32;
+                let h = (logical_h * scale).round() as i32;
+                let margin = (28.0 * scale).round() as i32;
+                let [left, top, right, _bottom] = rect;
+                let x = (right - w - margin).max(left + 4);
+                let y = top + margin;
+                let _ = panel.set_size(Size::Physical(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32)));
+                let _ = panel.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                let _ = panel.show();
+            } else {
+                let _ = panel.hide();
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::bootstrap();
@@ -95,6 +139,31 @@ pub fn run() {
                 let _ = window.set_title(
                     "Kotodama (言霊) — AI Game Localization Engine by First_Unknown",
                 );
+            }
+            let panel = WebviewWindowBuilder::new(
+                app,
+                "live-panel",
+                WebviewUrl::App("live-control.html".into()),
+            )
+            .title("Kotodama Live")
+            .inner_size(360.0, 378.0)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .closable(false)
+            .focused(false)
+            .focusable(false)
+            .content_protected(true)
+            .visible(false)
+            .build();
+            match panel {
+                Ok(_) => spawn_live_panel_sync(app.handle().clone()),
+                Err(e) => tracing::error!("Не удалось создать панель Kotodama Live: {e}"),
             }
 
             // System tray: left click restores the window, right click opens the menu.

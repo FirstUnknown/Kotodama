@@ -2,7 +2,7 @@ pub mod capture;
 pub mod overlay;
 pub mod win_ocr;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::capture::{capture_window_bgra, frame_diff_ratio, get_foreground_window_info};
-use crate::overlay::{Hotkey, OverlayVisualState, Win32OverlayHandle};
+use crate::overlay::{
+    cancel_region_picker, spawn_region_picker, Hotkey, OverlayVisualState, Win32OverlayHandle,
+};
 use crate::win_ocr::{check_english_ocr_available, recognize_bgra_frame};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ pub struct LiveGameInfo {
     pub exe: String,
     pub reason: String,
     pub region: Option<[f64; 4]>,
+    #[serde(default)]
+    pub rect: [i32; 4],
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,12 +102,54 @@ impl Default for LiveRuntimeSnapshot {
 
 pub type LiveTranslateFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+fn begin_region_pick(
+    snapshot: Arc<Mutex<LiveRuntimeSnapshot>>,
+    regions_by_exe: Arc<Mutex<HashMap<String, [f64; 4]>>>,
+    region_picking: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let (rect, exe) = snapshot
+        .lock()
+        .ok()
+        .and_then(|s| s.game.as_ref().map(|g| (g.rect, g.exe.clone())))
+        .ok_or_else(|| "Окно игры не найдено".to_string())?;
+    if region_picking.swap(true, Ordering::SeqCst) {
+        return Err("Выделение области уже открыто".into());
+    }
+    let snap_cb = snapshot.clone();
+    let regions_cb = regions_by_exe.clone();
+    let picking_cb = region_picking.clone();
+    let result = spawn_region_picker(
+        rect,
+        Arc::new(move |region| {
+            picking_cb.store(false, Ordering::SeqCst);
+            let Some(region) = region else { return };
+            if let Ok(mut map) = regions_cb.lock() {
+                map.insert(exe.clone(), region);
+            }
+            if let Ok(mut st) = snap_cb.lock()
+                && let Some(game) = st.game.as_mut()
+                && game.exe.eq_ignore_ascii_case(&exe)
+            {
+                game.region = Some(region);
+            }
+        }),
+    );
+    if result.is_err() {
+        region_picking.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
 pub struct LiveOverlayController {
     pub snapshot: Arc<Mutex<LiveRuntimeSnapshot>>,
     pub visual: Arc<Mutex<OverlayVisualState>>,
     stop_flag: Mutex<Arc<AtomicBool>>,
     force_now_flag: Arc<AtomicBool>,
     overlay_handle: Mutex<Option<Win32OverlayHandle>>,
+    panel_ready: AtomicBool,
+    panel_collapsed: AtomicBool,
+    regions_by_exe: Arc<Mutex<HashMap<String, [f64; 4]>>>,
+    region_picking: Arc<AtomicBool>,
 }
 
 impl Default for LiveOverlayController {
@@ -120,6 +166,10 @@ impl LiveOverlayController {
             stop_flag: Mutex::new(Arc::new(AtomicBool::new(true))),
             force_now_flag: Arc::new(AtomicBool::new(false)),
             overlay_handle: Mutex::new(None),
+            panel_ready: AtomicBool::new(false),
+            panel_collapsed: AtomicBool::new(false),
+            regions_by_exe: Arc::new(Mutex::new(HashMap::new())),
+            region_picking: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -133,6 +183,30 @@ impl LiveOverlayController {
         {
             h.notify_update();
         }
+    }
+
+    pub fn panel_ready(&self) -> bool {
+        self.panel_ready.load(Ordering::SeqCst)
+    }
+
+    pub fn set_panel_ready(&self) {
+        self.panel_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn panel_collapsed(&self) -> bool {
+        self.panel_collapsed.load(Ordering::SeqCst)
+    }
+
+    pub fn set_panel_collapsed(&self, collapsed: bool) {
+        self.panel_collapsed.store(collapsed, Ordering::SeqCst);
+    }
+
+    pub fn begin_region_pick(&self) -> Result<(), String> {
+        begin_region_pick(
+            self.snapshot.clone(),
+            self.regions_by_exe.clone(),
+            self.region_picking.clone(),
+        )
     }
 
     pub fn start(
@@ -160,6 +234,9 @@ impl LiveOverlayController {
         let snap_ref = self.snapshot.clone();
         let vis_ref = self.visual.clone();
         let force_now_hk = self.force_now_flag.clone();
+        let region_snap_hk = self.snapshot.clone();
+        let region_map_hk = self.regions_by_exe.clone();
+        let region_picking_hk = self.region_picking.clone();
         let hwnd_cell = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hwnd_cb = hwnd_cell.clone();
         let handle = Win32OverlayHandle::spawn(
@@ -189,11 +266,11 @@ impl LiveOverlayController {
                     force_now_hk.store(true, Ordering::SeqCst);
                 }
                 3 => {
-                    if let Ok(mut st) = snap_ref.lock()
-                        && let Some(ref mut g) = st.game
-                    {
-                        g.region = None;
-                    }
+                    let _ = begin_region_pick(
+                        region_snap_hk.clone(),
+                        region_map_hk.clone(),
+                        region_picking_hk.clone(),
+                    );
                 }
                 _ => {}
             }),
@@ -217,6 +294,8 @@ impl LiveOverlayController {
         let force_now = self.force_now_flag.clone();
         let snapshot = self.snapshot.clone();
         let visual = self.visual.clone();
+        let regions_by_exe = self.regions_by_exe.clone();
+        let region_picking = self.region_picking.clone();
         let poll_ms = (interval_sec.clamp(0.25, 3.0) * 1000.0) as u64;
 
         tokio::spawn(async move {
@@ -228,6 +307,9 @@ impl LiveOverlayController {
                 tokio::time::sleep(Duration::from_millis(poll_ms)).await;
                 if stop.load(Ordering::SeqCst) {
                     break;
+                }
+                if region_picking.load(Ordering::SeqCst) {
+                    continue;
                 }
 
                 let paused = snapshot.lock().map(|s| s.paused).unwrap_or(false);
@@ -251,7 +333,13 @@ impl LiveOverlayController {
                 let region = snapshot
                     .lock()
                     .ok()
-                    .and_then(|s| s.game.as_ref().and_then(|g| g.region));
+                    .and_then(|s| s.game.as_ref().and_then(|g| g.region))
+                    .or_else(|| {
+                        regions_by_exe
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&fg.exe_name).copied())
+                    });
 
                 {
                     if let Ok(mut s) = snapshot.lock() {
@@ -260,6 +348,7 @@ impl LiveOverlayController {
                             exe: fg.exe_name.clone(),
                             reason: "окно на переднем плане".into(),
                             region,
+                            rect: [fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3],
                         };
                         s.game = Some(info.clone());
                         s.last_game = Some(info);
@@ -365,6 +454,8 @@ impl LiveOverlayController {
         if let Ok(guard) = self.stop_flag.lock() {
             guard.store(true, Ordering::SeqCst);
         }
+        cancel_region_picker();
+        self.region_picking.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.overlay_handle.lock()
             && let Some(h) = guard.take()
         {
@@ -402,11 +493,24 @@ impl LiveOverlayController {
             "now" => {
                 self.force_now_flag.store(true, Ordering::SeqCst);
             }
+            "region" => {
+                self.begin_region_pick()?;
+            }
             "region_clear" => {
-                if let Ok(mut st) = self.snapshot.lock()
-                    && let Some(ref mut g) = st.game
+                let exe = self
+                    .snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.game.as_ref().map(|g| g.exe.clone()));
+                if let Ok(mut st) = self.snapshot.lock() {
+                    if let Some(ref mut g) = st.game {
+                        g.region = None;
+                    }
+                }
+                if let Some(exe) = exe
+                    && let Ok(mut map) = self.regions_by_exe.lock()
                 {
-                    g.region = None;
+                    map.remove(&exe);
                 }
             }
             _ => {}

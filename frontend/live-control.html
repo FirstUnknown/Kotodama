@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru" data-theme="quiet">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kotodama Live</title>
+<link rel="stylesheet" href="live-control.css">
+<script src="tauri-bridge.js"></script>
+</head>
+<body>
+<aside class="control-panel" id="controlPanel" aria-label="Kotodama Live">
+  <div class="accent-line"></div>
+  <header class="cp-head">
+    <div class="cp-brand">
+      <div class="seal" aria-hidden="true">言</div>
+      <div>
+        <div class="cp-title">KOTODAMA <span>LIVE</span></div>
+        <div class="cp-sub">Живой перевод</div>
+      </div>
+    </div>
+    <span class="cp-live" id="panelLive"><span class="dot"></span><span id="panelLiveLabel">LIVE</span></span>
+    <button class="cp-icon" id="collapseBtn" type="button" title="Свернуть панель" aria-label="Свернуть панель">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 15 6-6 6 6"/></svg>
+    </button>
+  </header>
+  <div class="cp-game"><span class="dot"></span><b id="panelGameTitle">Окно игры</b><span>· окно игры</span></div>
+  <div class="cp-actions">
+    <button class="cp-action primary" id="toggleTranslateBtn" type="button">
+      <span class="cp-ic"><svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></span>
+      <span class="cp-copy"><b id="toggleTranslateLabel">Скрыть перевод</b><small>показать или скрыть</small></span>
+      <kbd id="hkToggle">Alt+T</kbd>
+    </button>
+    <button class="cp-action" id="nowBtn" type="button">
+      <span class="cp-ic"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7Z"/></svg></span>
+      <span class="cp-copy"><b>Перевести сейчас</b><small>не ждать, пока текст допечатается</small></span>
+      <kbd id="hkNow">Alt+Y</kbd>
+    </button>
+    <button class="cp-action" id="regionBtn" type="button">
+      <span class="cp-ic"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/></svg></span>
+      <span class="cp-copy"><b id="regionLabel">Область текста</b><small>выбрать окно диалогов мышью</small></span>
+      <kbd id="hkRegion">Alt+R</kbd>
+    </button>
+    <button class="cp-action" id="settingsBtn" type="button">
+      <span class="cp-ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg></span>
+      <span class="cp-copy"><b>Настройки перевода</b><small>режим, размер и прозрачность плашки</small></span>
+    </button>
+  </div>
+  <footer class="cp-foot">
+    <span><i class="pulse-mini"></i><span id="panelLast">Ожидание первого перевода</span></span>
+    <span class="cp-perf" id="panelPerf">OCR — · перевод —</span>
+  </footer>
+  <div class="panel-toast" id="panelToast" role="status" aria-live="polite"></div>
+</aside>
+
+<button class="mini-widget" id="miniWidget" type="button" title="Развернуть Kotodama Live" aria-label="Развернуть Kotodama Live">
+  <span class="seal" aria-hidden="true">言</span>
+  <span class="mini-copy"><b>KOTODAMA <span>LIVE</span></b><small><span class="dot"></span><span id="miniState">Live · Alt+T скрыть</span></small></span>
+  <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+
+<script src="live-control.js"></script>
+</body>
+</html>

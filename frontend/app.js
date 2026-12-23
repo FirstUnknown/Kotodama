@@ -2401,6 +2401,7 @@ window.onBackendEvent = (ev) => {
       break;
     }
     case "preview_done": onPreviewDone(ev); break;
+    case "live_settings": showPage("live"); break;
     case "task_error": {
       S.busy = false;
       S.inRun = false;
