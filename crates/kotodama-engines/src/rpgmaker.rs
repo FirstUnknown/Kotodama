@@ -407,8 +407,11 @@ pub fn inject_mv_mz(
         if changed {
             backup_copy_if_missing(game_dir, &fp, backup_root)?;
             let bak = fp.with_extension("json.bak");
-            if !bak.exists() && fs::copy(&fp, &bak).is_ok() {
-                push_bak(&bak);
+            if !bak.exists() {
+                crate::unity::journal_added_file(backup_root, game_dir, &bak)?;
+                if fs::copy(&fp, &bak).is_ok() {
+                    push_bak(&bak);
+                }
             }
             fs::write(&fp, serde_json::to_string(&val)?)?;
             files_modified.push(fp.display().to_string());
@@ -496,8 +499,11 @@ pub fn inject_mv_mz(
         if changed {
             backup_copy_if_missing(game_dir, &ce_path, backup_root)?;
             let bak = ce_path.with_extension("json.bak");
-            if !bak.exists() && fs::copy(&ce_path, &bak).is_ok() {
-                push_bak(&bak);
+            if !bak.exists() {
+                crate::unity::journal_added_file(backup_root, game_dir, &bak)?;
+                if fs::copy(&ce_path, &bak).is_ok() {
+                    push_bak(&bak);
+                }
             }
             fs::write(&ce_path, serde_json::to_string(&ce_val)?)?;
             files_modified.push(ce_path.display().to_string());

@@ -6,6 +6,14 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
+#[cfg(target_os = "windows")]
+use windows::core::PCWSTR;
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+#[cfg(target_os = "windows")]
+use windows::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+};
 
 #[derive(Debug, Clone)]
 pub struct KotodamaPaths {
@@ -193,21 +201,171 @@ impl Default for Settings {
     }
 }
 
+const DPAPI_PREFIX: &str = "dpapi:v1:";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        out.push(u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(data.len()).context("API-ключ слишком длинный")?,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(
+            &input,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .context("Windows DPAPI не смог зашифровать API-ключ")?;
+    }
+    let result = unsafe {
+        if output.pbData.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        }
+    };
+    unsafe {
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(data.len()).context("Зашифрованный API-ключ слишком длинный")?,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .context("Windows DPAPI не смог расшифровать API-ключ")?;
+    }
+    let result = unsafe {
+        if output.pbData.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        }
+    };
+    unsafe {
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn dpapi_protect(_data: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("Windows DPAPI недоступен на этой платформе")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn dpapi_unprotect(_data: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("Windows DPAPI недоступен на этой платформе")
+}
+
+fn encrypt_setting_secret(plain: &str) -> Result<String> {
+    let protected = dpapi_protect(plain.as_bytes())?;
+    Ok(format!("{DPAPI_PREFIX}{}", hex_encode(&protected)))
+}
+
+fn decrypt_setting_secret(stored: &str) -> Option<String> {
+    let encoded = stored.strip_prefix(DPAPI_PREFIX)?;
+    let protected = hex_decode(encoded)?;
+    let plain = dpapi_unprotect(&protected).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+fn backup_corrupt_settings(path: &Path) -> Option<PathBuf> {
+    let name = format!(
+        "{}.corrupt-{}.bak",
+        path.file_name()?.to_string_lossy(),
+        chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+    );
+    let backup = path.with_file_name(name);
+    fs::copy(path, &backup).ok().map(|_| backup)
+}
+
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        if let Ok(raw) = fs::read_to_string(path)
-            && let Ok(parsed) = serde_json::from_str::<Settings>(&raw)
-        {
-            return parsed;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(error) => {
+                tracing::warn!("Не удалось прочитать settings.json: {error}");
+                return Self::default();
+            }
+        };
+        let mut parsed = match serde_json::from_str::<Settings>(&raw) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let backup = backup_corrupt_settings(path);
+                tracing::warn!(
+                    "settings.json повреждён: {error}; резервная копия: {:?}",
+                    backup
+                );
+                return Self::default();
+            }
+        };
+        for value in parsed.cloud_keys.values_mut() {
+            if value.starts_with(DPAPI_PREFIX) {
+                match decrypt_setting_secret(value) {
+                    Some(plain) => *value = plain,
+                    None => {
+                        tracing::warn!("Не удалось расшифровать один из сохранённых API-ключей");
+                        value.clear();
+                    }
+                }
+            }
         }
-        Self::default()
+        parsed
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(self)?;
+        let mut stored = self.clone();
+        for value in stored.cloud_keys.values_mut() {
+            if !value.is_empty() {
+                *value = encrypt_setting_secret(value)
+                    .context("Не удалось защитить API-ключ средствами Windows")?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&stored)?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, body)?;
         if let Ok(file) = fs::File::open(&tmp) {
@@ -298,6 +456,7 @@ pub struct ModelPreset {
     pub bytes: u64,
     pub partial: Option<u64>,
     pub url: String,
+    pub sha256: String,
 }
 
 pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
@@ -311,6 +470,7 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
             9.0,
             16,
             "https://huggingface.co/bartowski/mlabonne_Qwen3-14B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf",
+            "3fe972a7c6e847ec791453b89a7333d369fbde329cbd4cc9a4f0598854db5d54",
         ),
         (
             "gemma3-12b-abliterated",
@@ -320,6 +480,7 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
             7.3,
             12,
             "https://huggingface.co/bartowski/mlabonne_gemma-3-12b-it-abliterated-GGUF/resolve/main/mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf",
+            "d1702ca02f33f97c4763cc23041e90b1586c6b8ee33fedc1c62e62045a845d2b",
         ),
         (
             "qwen2.5-14b-abliterated-q5",
@@ -329,6 +490,7 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
             10.5,
             16,
             "https://huggingface.co/RichardErkhov/huihui-ai_-_Qwen2.5-14B-Instruct-abliterated-v2-gguf/resolve/main/Qwen2.5-14B-Instruct-abliterated-v2.Q5_K_M.gguf",
+            "82adeae296b6a86f9216a957df8210c5be1c661d9e19c0deaa6aa514948eec63",
         ),
         (
             "qwen3-8b-abliterated",
@@ -338,6 +500,7 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
             5.0,
             8,
             "https://huggingface.co/bartowski/mlabonne_Qwen3-8B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf",
+            "361557e69ad101ee22b1baf427283b7ddcf81bc7532b8cee8ac2c6b4d1b81ead",
         ),
         (
             "qwen2.5-7b-abliterated",
@@ -347,6 +510,7 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
             4.7,
             8,
             "https://huggingface.co/mradermacher/Qwen2.5-7B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-7B-Instruct-abliterated.Q4_K_M.gguf",
+            "72a55f16d3fe3647f5e4bd4a59bd3db000cc61f0e050f51993176e5bcbf0f93c",
         ),
         (
             "qwen2.5-3b-instruct",
@@ -356,12 +520,13 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
             2.1,
             8,
             "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+            "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
         ),
     ];
 
     specs
         .into_iter()
-        .map(|(id, title, description, filename, size_gb, min_ram_gb, url)| {
+        .map(|(id, title, description, filename, size_gb, min_ram_gb, url, sha256)| {
             let full_path = gguf_dir.join(filename);
             let part_path = gguf_dir.join(format!("{filename}.part"));
             let meta_bytes = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
@@ -378,6 +543,7 @@ pub fn built_in_presets(models_dir: &Path) -> Vec<ModelPreset> {
                 bytes: meta_bytes,
                 partial,
                 url: url.to_string(),
+                sha256: sha256.to_string(),
             }
         })
         .collect()
@@ -521,6 +687,12 @@ mod tests {
                 p.filename,
                 p.url
             );
+            assert_eq!(p.sha256.len(), 64, "preset {} must pin SHA-256", p.id);
+            assert!(
+                p.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                "preset {} has a non-hex SHA-256",
+                p.id
+            );
         }
     }
 
@@ -543,5 +715,51 @@ mod tests {
             persisted["cloud_keys"]["gemini"].as_str(),
             Some("super-secret-test-key")
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn cloud_keys_are_dpapi_protected_at_rest_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "kotodama_settings_dpapi_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings
+            .cloud_keys
+            .insert("gemini".into(), "super-secret-dpapi-test".into());
+        settings.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("super-secret-dpapi-test"));
+        assert!(raw.contains(DPAPI_PREFIX));
+        let loaded = Settings::load(&path);
+        assert_eq!(
+            loaded.cloud_keys.get("gemini").map(String::as_str),
+            Some("super-secret-dpapi-test")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_before_default_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "kotodama_settings_corrupt_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, "{not valid json").unwrap();
+        let _ = Settings::load(&path);
+        let backups = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("settings.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

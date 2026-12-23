@@ -1030,7 +1030,11 @@ pub fn inject_godot(
     // loads entries from internationalization/locale/translations on startup.
     let po_path = game_dir.join("kotodama_ru.po");
     let po_existed = po_path.is_file();
-    backup_copy_if_missing(game_dir, &po_path, backup_root)?;
+    if po_existed {
+        backup_copy_if_missing(game_dir, &po_path, backup_root)?;
+    } else {
+        crate::unity::journal_added_file(backup_root, game_dir, &po_path)?;
+    }
     fs::write(&po_path, po_body.as_bytes())?;
     let mut files_modified: Vec<String> = Vec::new();
     let mut files_added: Vec<String> = Vec::new();
@@ -1041,7 +1045,6 @@ pub fn inject_godot(
     }
     let override_cfg = game_dir.join("override.cfg");
     let override_existed = override_cfg.is_file();
-    backup_copy_if_missing(game_dir, &override_cfg, backup_root)?;
     let mut cfg_txt = fs::read_to_string(&override_cfg).unwrap_or_default();
     let mut missing = String::new();
     if !cfg_txt.contains("locale/locale=\"ru\"") {
@@ -1051,6 +1054,11 @@ pub fn inject_godot(
         missing.push_str("locale/translations=PackedStringArray(\"res://kotodama_ru.po\")\n");
     }
     if !missing.is_empty() {
+        if override_existed {
+            backup_copy_if_missing(game_dir, &override_cfg, backup_root)?;
+        } else {
+            crate::unity::journal_added_file(backup_root, game_dir, &override_cfg)?;
+        }
         if !cfg_txt.is_empty() && !cfg_txt.ends_with('\n') {
             cfg_txt.push('\n');
         }

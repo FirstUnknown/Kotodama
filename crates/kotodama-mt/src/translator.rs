@@ -19,13 +19,33 @@ pub struct MtModelFiles {
     pub vocab_json: PathBuf,
 }
 
-pub fn opus_mt_onnx_specs() -> Vec<(&'static str, &'static str)> {
+pub fn opus_mt_onnx_specs() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
-        ("encoder_model_quantized.onnx", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/onnx/encoder_model_quantized.onnx"),
-        ("decoder_model_quantized.onnx", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/onnx/decoder_model_quantized.onnx"),
-        ("source.spm", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/source.spm"),
-        ("target.spm", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/target.spm"),
-        ("vocab.json", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/vocab.json"),
+        (
+            "encoder_model_quantized.onnx",
+            "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/onnx/encoder_model_quantized.onnx",
+            "97f28d8295d231b7da721ded06fa8c034787df2122cd8f85b904abdc4d15bd53",
+        ),
+        (
+            "decoder_model_quantized.onnx",
+            "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/onnx/decoder_model_quantized.onnx",
+            "7e4e602c31130176b086cd4bf31d6d08d44a6a367617e910870e0ea3e5408574",
+        ),
+        (
+            "source.spm",
+            "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/source.spm",
+            "16bebef1389a0b8ab452772c4e35b9e605e5713f8ac7baa71ca701394eaa086d",
+        ),
+        (
+            "target.spm",
+            "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/target.spm",
+            "745998e51ba5b058e38b7ac7765c25c43ed5c1c39cc92b27163b9b2e323c9d7c",
+        ),
+        (
+            "vocab.json",
+            "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/vocab.json",
+            "5cf0d95d930d8d3e783c9e2f46a72f08b43a18060dab4ddefbcb66a733efedcb",
+        ),
     ]
 }
 
@@ -180,5 +200,21 @@ impl OpusMtTranslator {
         }
 
         Ok(SentencePieceModel::decode_pieces(&out_pieces))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opus_mt_onnx_specs;
+
+    #[test]
+    fn onnx_specs_pin_sha256_for_every_file() {
+        let specs = opus_mt_onnx_specs();
+        assert_eq!(specs.len(), 5);
+        for (_, url, sha256) in specs {
+            assert!(url.starts_with("https://"));
+            assert_eq!(sha256.len(), 64, "missing SHA-256 for {url}");
+            assert!(sha256.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 }

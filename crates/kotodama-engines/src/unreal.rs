@@ -537,7 +537,12 @@ pub fn inject_unreal(
     let mods_dir = paks_dir.join("~mods");
     fs::create_dir_all(&mods_dir)?;
     let out_pak = mods_dir.join("z_Kotodama_P.pak");
-    backup_copy_if_missing(game_dir, &out_pak, backup_root)?;
+    let out_existed = out_pak.is_file();
+    if out_existed {
+        backup_copy_if_missing(game_dir, &out_pak, backup_root)?;
+    } else {
+        crate::unity::journal_added_file(backup_root, game_dir, &out_pak)?;
+    }
     write_patch_pak_v3(&out_pak, "../../../", &pak_payloads)?;
 
     let rel = out_pak
@@ -545,11 +550,12 @@ pub fn inject_unreal(
         .map(|r| r.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| "Content/Paks/~mods/z_Kotodama_P.pak".into());
 
-    Ok(InjectionOutcome {
-        files_modified: Vec::new(),
-        files_added: vec![rel],
-        warnings: Vec::new(),
-    })
+    let (files_modified, files_added) = if out_existed {
+        (vec![rel], Vec::new())
+    } else {
+        (Vec::new(), vec![rel])
+    };
+    Ok(InjectionOutcome { files_modified, files_added, warnings: Vec::new() })
 }
 
 #[cfg(test)]

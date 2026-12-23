@@ -145,17 +145,8 @@ pub fn backup_copy_if_missing(
     target: &Path,
     backup_root: Option<&Path>,
 ) -> Result<()> {
-    if let Some(root) = backup_root
-        && target.is_file()
-        && let Ok(rel) = target.strip_prefix(game_dir)
-    {
-        let bak_file = root.join("files").join(rel);
-        if !bak_file.exists() {
-            if let Some(parent) = bak_file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(target, bak_file)?;
-        }
-    }
-    Ok(())
+    // Use the same staged, byte-verified, completion-marked journal as Unity.
+    // The old direct copy could leave an unverified partial snapshot that the
+    // next restore might mistake for the original.
+    crate::unity::journal_modified_file(backup_root, game_dir, target)
 }

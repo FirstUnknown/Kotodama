@@ -14,6 +14,7 @@ serde_json.workspace = true
 sysinfo.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+windows.workspace = true
 walkdir.workspace = true
 zip.workspace = true
 kotodama-engines = { path = "../kotodama-engines" }

@@ -221,10 +221,7 @@ pub struct OcrStatus {
 }
 
 pub fn check_ocr_assets(resources_dir: &Path) -> OcrStatus {
-    let ocr_dir = resources_dir.join("ocr");
-    let models_present = ocr_dir.join("det_ppocrv5_mobile.onnx").is_file()
-        && ocr_dir.join("rec_en_ppocrv5_mobile.onnx").is_file()
-        && ocr_dir.join("rec_eslav_ppocrv5_mobile.onnx").is_file();
+    let models_present = paddle_ocr::models_present(resources_dir);
     OcrStatus {
         running: false,
         ocr_ready: models_present || check_english_ocr_available(),
@@ -498,7 +495,7 @@ impl LiveOverlayController {
             st.capture_excluded = handle.capture_excluded;
             st.busy_hotkeys = handle.busy_hotkeys.clone();
             st.ocr_name = if use_paddle { "paddle".into() } else { "windows_ocr".into() };
-            st.ocr_ok = check_english_ocr_available();
+            st.ocr_ok = use_paddle || check_english_ocr_available();
             st.ocr_code = if st.ocr_ok { None } else { Some("no_language".into()) };
             st.last_error = None;
         }

@@ -1,8 +1,6 @@
 use std::time::Instant;
 
 use anyhow::{bail, Result};
-use windows::core::HSTRING;
-use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
@@ -19,23 +17,36 @@ pub struct WinOcrOutput {
 }
 
 pub fn check_english_ocr_available() -> bool {
-    let Ok(lang) = Language::CreateLanguage(&HSTRING::from("en-US")) else {
+    let Ok(languages) = OcrEngine::AvailableRecognizerLanguages() else {
         return false;
     };
-    OcrEngine::IsLanguageSupported(&lang).unwrap_or(false)
-        || OcrEngine::TryCreateFromUserProfileLanguages().is_ok()
+    languages.into_iter().any(|language| {
+        language
+            .LanguageTag()
+            .map(|tag| {
+                let tag = tag.to_string().to_ascii_lowercase();
+                tag == "en" || tag.starts_with("en-")
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn create_ocr_engine() -> Result<OcrEngine> {
-    let engine = if let Ok(lang) = Language::CreateLanguage(&HSTRING::from("en-US"))
-        && let Ok(eng) = OcrEngine::TryCreateFromLanguage(&lang)
-    {
-        eng
-    } else {
-        OcrEngine::TryCreateFromUserProfileLanguages()
-            .map_err(|e| anyhow::anyhow!("Windows OCR недоступен: {e}"))?
-    };
-    Ok(engine)
+    let languages = OcrEngine::AvailableRecognizerLanguages()
+        .map_err(|e| anyhow::anyhow!("Windows OCR недоступен: {e}"))?;
+    for language in languages {
+        let is_english = language
+            .LanguageTag()
+            .map(|tag| {
+                let tag = tag.to_string().to_ascii_lowercase();
+                tag == "en" || tag.starts_with("en-")
+            })
+            .unwrap_or(false);
+        if is_english && let Ok(engine) = OcrEngine::TryCreateFromLanguage(&language) {
+            return Ok(engine);
+        }
+    }
+    bail!("Windows OCR: не установлен английский язык распознавания")
 }
 
 fn luminance_histogram(frame: &BgraFrame) -> Option<(Vec<u8>, [u32; 256])> {

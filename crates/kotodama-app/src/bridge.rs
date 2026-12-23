@@ -2076,6 +2076,20 @@ fn sha256_file(path: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn verify_model_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Ожидаемая SHA-256 модели отсутствует или повреждена.".to_string());
+    }
+    let actual = sha256_file(path).map_err(|e| format!("Не удалось прочитать загруженный файл: {e}"))?;
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 загруженного файла не совпала с ожидаемой (получено {actual})."
+        ))
+    }
+}
+
 /// Copy the user's ZIP once into a private staging directory. Inspection and
 /// extraction both use this snapshot, so replacing the original file after the
 /// warning dialog cannot change what gets installed.
@@ -2980,6 +2994,17 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
                 .and_then(|r| r.content_length())
                 .unwrap_or(0);
             if remote_len > 0 && existing >= remote_len {
+                if let Err(error) = verify_model_sha256(&part_path, &preset.sha256) {
+                    let _ = fs::remove_file(&part_path);
+                    emit_event(&app, json!({
+                        "type": "download",
+                        "task": task_key,
+                        "urls": [&preset.url],
+                        "log": log_path,
+                        "error": format!("Скачанный файл не прошёл проверку SHA-256: {error}")
+                    }));
+                    return;
+                }
                 if fs::rename(&part_path, &final_path).is_ok() {
                     emit_event(&app, json!({
                         "type": "download",
@@ -3093,6 +3118,19 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
                         }));
                         return;
                     }
+                    if complete
+                        && let Err(error) = verify_model_sha256(&part_path, &preset.sha256)
+                    {
+                        let _ = fs::remove_file(&part_path);
+                        emit_event(&app, json!({
+                            "type": "download",
+                            "task": task_key,
+                            "urls": [&preset.url],
+                            "log": log_path,
+                            "error": format!("Скачанный файл не прошёл проверку SHA-256: {error}")
+                        }));
+                        return;
+                    }
                     if complete && fs::rename(&part_path, &final_path).is_ok() {
                         emit_event(&app, json!({
                             "type": "download",
@@ -3166,9 +3204,19 @@ fn handle_download_machine(app: AppHandle, state: &AppState) -> Value {
         let specs = opus_mt_onnx_specs();
         let total_files = specs.len();
 
-        for (idx, (fname, url)) in specs.into_iter().enumerate() {
+        for (idx, (fname, url, expected_sha256)) in specs.into_iter().enumerate() {
             let dst = target_dir.join(fname);
             if dst.is_file() && fs::metadata(&dst).map(|m| m.len()).unwrap_or(0) > 1024 {
+                if let Err(error) = verify_model_sha256(&dst, expected_sha256) {
+                    emit_event(&app, json!({
+                        "type": "download",
+                        "task": "machine",
+                        "error": format!(
+                            "Файл {fname} не прошёл проверку SHA-256: {error} Удалите его и повторите загрузку."
+                        )
+                    }));
+                    return;
+                }
                 continue;
             }
             let tmp = target_dir.join(format!("{fname}.part"));
@@ -3245,6 +3293,15 @@ fn handle_download_machine(app: AppHandle, state: &AppState) -> Value {
                             "type": "download",
                             "task": "machine",
                             "error": format!("Файл {fname} загружен не полностью ({done}/{f_total})")
+                        }));
+                        return;
+                    }
+                    if let Err(error) = verify_model_sha256(&tmp, expected_sha256) {
+                        let _ = fs::remove_file(&tmp);
+                        emit_event(&app, json!({
+                            "type": "download",
+                            "task": "machine",
+                            "error": format!("Файл {fname} не прошёл проверку SHA-256: {error}")
                         }));
                         return;
                     }
