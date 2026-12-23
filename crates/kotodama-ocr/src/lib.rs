@@ -266,6 +266,7 @@ impl LiveOverlayController {
             vis.font_scale = font_scale;
             vis.visible = false;
             vis.text.clear();
+            vis.region = None;
         }
 
         let snap_ref = self.snapshot.clone();
@@ -395,6 +396,28 @@ impl LiveOverlayController {
                     }
                 }
 
+                let geometry_changed = if let Ok(mut vis) = visual.lock() {
+                    let changed = vis.target_rect != fg.rect || vis.region != region;
+                    if changed {
+                        vis.target_rect = fg.rect;
+                        vis.region = region;
+                    }
+                    changed
+                } else {
+                    false
+                };
+                if geometry_changed && self_hwnd != 0 {
+                    unsafe {
+                        let hwnd = windows::Win32::Foundation::HWND(self_hwnd as *mut _);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+
                 let hwnd_val = fg.hwnd;
                 let cap_res = tokio::task::spawn_blocking(move || {
                     capture_window_bgra(hwnd_val, region)
@@ -491,6 +514,7 @@ impl LiveOverlayController {
                         vis.text = tr.clone();
                         vis.visible = true;
                         vis.target_rect = fg.rect;
+                        vis.region = region;
                     }
                     if self_hwnd != 0 {
                         unsafe {
@@ -532,6 +556,7 @@ impl LiveOverlayController {
         if let Ok(mut vis) = self.visual.lock() {
             vis.visible = false;
             vis.text.clear();
+            vis.region = None;
         }
         if let Ok(mut st) = self.snapshot.lock() {
             st.running = false;

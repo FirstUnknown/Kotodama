@@ -5,9 +5,10 @@ use std::thread;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE,
-    DT_WORDBREAK, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+    DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetStockObject, InvalidateRect, ReleaseDC,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_CALCRECT, DT_CENTER,
+    DT_SINGLELINE, DT_WORDBREAK, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -405,6 +406,7 @@ pub struct OverlayVisualState {
     pub opacity: f64,
     pub font_scale: f64,
     pub target_rect: (i32, i32, i32, i32),
+    pub region: Option<[f64; 4]>,
 }
 
 impl Default for OverlayVisualState {
@@ -415,7 +417,109 @@ impl Default for OverlayVisualState {
             opacity: 0.86,
             font_scale: 1.0,
             target_rect: (100, 100, 1100, 700),
+            region: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayLayout {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+fn overlay_width(target: [i32; 4], region: Option<[f64; 4]>, font_scale: f64) -> i32 {
+    let [left, _top, right, _bottom] = target;
+    let target_w = (right - left).max(400);
+    let scale = font_scale.clamp(0.7, 2.0);
+    if let Some([_nx, _ny, nw, _nh]) = region {
+        let region_w = (target_w as f64 * nw.clamp(0.05, 1.0)).round() as i32;
+        region_w
+            .max((260.0 * scale).round() as i32)
+            .min((target_w - 8).max(1))
+    } else {
+        (target_w as f64 * 0.82).round() as i32
+    }
+}
+
+fn overlay_layout(
+    target: [i32; 4],
+    region: Option<[f64; 4]>,
+    font_scale: f64,
+    text_height: i32,
+) -> OverlayLayout {
+    let scale = font_scale.clamp(0.7, 2.0);
+    let [left, top, right, bottom] = target;
+    let target_w = (right - left).max(400);
+    let target_h = (bottom - top).max(120);
+    let width = overlay_width(target, region, scale);
+    let pad_y = (16.0 * scale).round() as i32;
+    let desired_height = (text_height.max(1) + 2 * pad_y).max((76.0 * scale).round() as i32);
+    let max_height = (target_h - 8).max(1);
+    let height = desired_height.min(max_height);
+
+    if let Some([nx, ny, nw, nh]) = region {
+        let region_left = left + (nx.clamp(0.0, 0.95) * target_w as f64).round() as i32;
+        let region_top = top + (ny.clamp(0.0, 0.95) * target_h as f64).round() as i32;
+        let region_w = (nw.clamp(0.05, 1.0) * target_w as f64).round() as i32;
+        let region_h = (nh.clamp(0.05, 1.0) * target_h as f64).round() as i32;
+        let height = desired_height.max(region_h).min(max_height);
+        let x = (region_left + (region_w - width) / 2)
+            .clamp(left + 4, (right - width - 4).max(left + 4));
+        let y = (region_top + region_h - height)
+            .clamp(top + 4, (bottom - height - 4).max(top + 4));
+        OverlayLayout { x, y, width, height }
+    } else {
+        let x = left + (target_w - width) / 2;
+        let y = (bottom - height - (28.0 * scale).round() as i32)
+            .clamp(top + 4, (bottom - height - 4).max(top + 4));
+        OverlayLayout { x, y, width, height }
+    }
+}
+
+fn measure_overlay_text(text: &str, font_scale: f64, max_width: i32) -> i32 {
+    unsafe {
+        let hdc = GetDC(HWND::default());
+        if hdc.0.is_null() {
+            return 0;
+        }
+        let font_px = (-24.0 * font_scale.clamp(0.7, 2.0)) as i32;
+        let font = CreateFontW(
+            font_px,
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            4, // ANTIALIASED_QUALITY
+            0,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(hdc, font);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: max_width.max(20),
+            bottom: 0,
+        };
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut wide,
+            &mut rc,
+            DT_CENTER | DT_WORDBREAK | DT_CALCRECT,
+        );
+        let _ = SelectObject(hdc, old_font);
+        let _ = DeleteObject(font);
+        let _ = ReleaseDC(HWND::default(), hdc);
+        (rc.bottom - rc.top).max(1)
     }
 }
 
@@ -562,29 +666,53 @@ unsafe extern "system" fn overlay_wnd_proc(
     match msg {
         WM_KOTO_UPDATE => {
             if let Some(ctx) = OVERLAY_CTX.lock().ok().and_then(|g| g.clone())
-                && let Ok(vis) = ctx.visual.lock()
+                && let Some(vis) = ctx.visual.lock().ok().map(|v| v.clone())
             {
                 let alpha = (vis.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
                 let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) };
                 if vis.visible && !vis.text.trim().is_empty() {
-                    let (left, top, right, bottom) = vis.target_rect;
-                    let target_w = (right - left).max(400);
-                    let w = (target_w as f64 * 0.82) as i32;
-                    let x = left + (target_w - w) / 2;
-                    let h = (110.0 * vis.font_scale.clamp(0.7, 2.0)) as i32;
-                    let y = (bottom - h - 28).max(top + 20);
+                    let scale = vis.font_scale.clamp(0.7, 2.0);
+                    let target = [
+                        vis.target_rect.0,
+                        vis.target_rect.1,
+                        vis.target_rect.2,
+                        vis.target_rect.3,
+                    ];
+                    let width = overlay_width(target, vis.region, scale);
+                    let pad_x = (18.0 * scale).round() as i32;
+                    let text_h =
+                        measure_overlay_text(&vis.text, scale, (width - 2 * pad_x).max(20));
+                    let layout = overlay_layout(target, vis.region, scale, text_h);
                     let _ = unsafe {
                         windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
-                            x,
-                            y,
-                            w,
-                            h,
+                            layout.x,
+                            layout.y,
+                            layout.width,
+                            layout.height,
                             windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
                         )
                     };
-                    let _ = unsafe { MoveWindow(hwnd, x, y, w, h, true) };
+                    let _ = unsafe {
+                        MoveWindow(hwnd, layout.x, layout.y, layout.width, layout.height, true)
+                    };
+                    let radius = ((10.0 * scale).round() as i32)
+                        .min(layout.height / 2)
+                        .max(1);
+                    let region = unsafe {
+                        CreateRoundRectRgn(
+                            0,
+                            0,
+                            layout.width + 1,
+                            layout.height + 1,
+                            radius * 2,
+                            radius * 2,
+                        )
+                    };
+                    if !region.0.is_null() {
+                        let _ = unsafe { SetWindowRgn(hwnd, region, true) };
+                    }
                     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                     let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, true) };
                 } else {
@@ -616,7 +744,30 @@ unsafe extern "system" fn overlay_wnd_proc(
                 && let Ok(vis) = ctx.visual.lock()
                 && !vis.text.is_empty()
             {
-                let font_px = (-24.0 * vis.font_scale.clamp(0.7, 2.0)) as i32;
+                let scale = vis.font_scale.clamp(0.7, 2.0);
+                let radius = ((10.0 * scale).round() as i32)
+                    .min((rc.bottom - rc.top).max(1) / 2)
+                    .max(1);
+                let border_pen = unsafe { CreatePen(PS_SOLID, 1, COLORREF(0x003D322B)) };
+                let old_pen = unsafe { SelectObject(hdc, border_pen) };
+                let null_brush = unsafe { GetStockObject(NULL_BRUSH) };
+                let old_brush = unsafe { SelectObject(hdc, null_brush) };
+                let _ = unsafe {
+                    RoundRect(
+                        hdc,
+                        rc.left,
+                        rc.top,
+                        rc.right,
+                        rc.bottom,
+                        radius * 2,
+                        radius * 2,
+                    )
+                };
+                let _ = unsafe { SelectObject(hdc, old_pen) };
+                let _ = unsafe { SelectObject(hdc, old_brush) };
+                let _ = unsafe { DeleteObject(border_pen) };
+
+                let font_px = (-24.0 * scale) as i32;
                 let font = unsafe {
                     CreateFontW(
                         font_px,
@@ -637,12 +788,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 };
                 let old_font = unsafe { SelectObject(hdc, font) };
                 unsafe { SetBkMode(hdc, TRANSPARENT) };
-                unsafe { SetTextColor(hdc, COLORREF(0x00ffffff)) };
+                unsafe { SetTextColor(hdc, COLORREF(0x00F6F2EE)) };
+                let pad_x = (18.0 * scale).round() as i32;
+                let text_width = (rc.right - rc.left - 2 * pad_x).max(20);
+                let text_h = measure_overlay_text(&vis.text, scale, text_width);
+                let text_top = rc.top + ((rc.bottom - rc.top).max(1) - text_h).max(0) / 2;
                 let mut text_rc = RECT {
-                    left: rc.left + 16,
-                    top: rc.top + 12,
-                    right: rc.right - 16,
-                    bottom: rc.bottom - 12,
+                    left: rc.left + pad_x,
+                    top: text_top,
+                    right: rc.right - pad_x,
+                    bottom: text_top + text_h,
                 };
                 let mut wide: Vec<u16> = vis.text.encode_utf16().collect();
                 unsafe {
@@ -696,5 +851,23 @@ mod tests {
             [0.0, 0.0, 1.0, 1.0]
         );
         assert!(normalized_region((10, 10), (12, 12), 1600, 1200).is_none());
+    }
+
+    #[test]
+    fn overlay_uses_the_selected_region_for_position_and_growth() {
+        let target = [0, 0, 1600, 1000];
+        let region = Some([0.1, 0.7, 0.5, 0.2]);
+        assert_eq!(
+            overlay_layout(target, region, 1.0, 40),
+            OverlayLayout { x: 160, y: 700, width: 800, height: 200 }
+        );
+        assert_eq!(
+            overlay_layout(target, region, 1.0, 300),
+            OverlayLayout { x: 160, y: 568, width: 800, height: 332 }
+        );
+        assert_eq!(
+            overlay_layout(target, None, 1.0, 40),
+            OverlayLayout { x: 144, y: 896, width: 1312, height: 76 }
+        );
     }
 }
