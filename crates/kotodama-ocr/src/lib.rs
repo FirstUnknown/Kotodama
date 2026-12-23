@@ -72,7 +72,7 @@ pub fn check_ocr_assets(resources_dir: &Path) -> OcrStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivePhrase {
     pub src: String,
     pub tr: String,

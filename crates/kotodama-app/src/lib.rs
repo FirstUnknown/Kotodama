@@ -4,12 +4,13 @@ mod bridge;
 mod pipeline;
 mod updater;
 
+use std::fs;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use kotodama_core::{init_logging, KotodamaPaths, Settings};
 use kotodama_llm::{AgeRating, LlmClient, LlamaServerProcess};
-use kotodama_ocr::LiveOverlayController;
+use kotodama_ocr::{LiveOverlayController, LivePhrase};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -126,6 +127,56 @@ fn spawn_live_panel_sync(app: tauri::AppHandle) {
     });
 }
 
+fn save_live_history(state: &AppState) {
+    let recent = state
+        .live_overlay
+        .snapshot
+        .lock()
+        .map(|s| s.recent.clone())
+        .unwrap_or_default();
+    let path = state.paths.cache_dir.join("live_recent.json");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&recent) {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+fn load_live_history(app: &tauri::AppHandle) {
+    let path = app.state::<AppState>().paths.cache_dir.join("live_recent.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut recent) = serde_json::from_str::<Vec<LivePhrase>>(&raw) else {
+        return;
+    };
+    recent.truncate(12);
+    if let Ok(mut snap) = app.state::<AppState>().live_overlay.snapshot.lock() {
+        snap.recent = recent;
+    }
+}
+
+fn spawn_live_history_save(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last: Option<Vec<LivePhrase>> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let state = app.state::<AppState>();
+            let recent = state
+                .live_overlay
+                .snapshot
+                .lock()
+                .map(|s| s.recent.clone())
+                .unwrap_or_default();
+            if last.as_ref() != Some(&recent) {
+                save_live_history(&state);
+                last = Some(recent);
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::bootstrap();
@@ -140,6 +191,8 @@ pub fn run() {
                     "Kotodama (言霊) — AI Game Localization Engine by First_Unknown",
                 );
             }
+            load_live_history(app.handle());
+            spawn_live_history_save(app.handle().clone());
             let panel = WebviewWindowBuilder::new(
                 app,
                 "live-panel",
@@ -250,6 +303,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let st = app_handle.state::<AppState>();
+            save_live_history(&st);
             st.cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             st.live_overlay.stop();
             tauri::async_runtime::block_on(async {
