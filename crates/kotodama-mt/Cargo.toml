@@ -6,6 +6,7 @@ authors.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+kotodama-ort = { path = "../kotodama-ort" }
 ort.workspace = true
 serde.workspace = true
 serde_json.workspace = true

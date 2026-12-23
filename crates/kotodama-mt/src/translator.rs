@@ -1,15 +1,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use ort::session::Session;
 use ort::value::Tensor;
 
 use crate::spm::SentencePieceModel;
-
-static GLOBAL_ORT_ENV: OnceLock<Arc<ort::environment::Environment>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct MtModelFiles {
@@ -29,19 +27,6 @@ pub fn opus_mt_onnx_specs() -> Vec<(&'static str, &'static str)> {
         ("target.spm", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/target.spm"),
         ("vocab.json", "https://huggingface.co/Xenova/opus-mt-en-ru/resolve/main/vocab.json"),
     ]
-}
-
-pub fn find_onnxruntime_dll(resources_dir: &Path) -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let candidates = [
-        resources_dir.join("ort").join("onnxruntime.dll"),
-        exe_dir.join("onnxruntime.dll"),
-        PathBuf::from(r"c:\Games\RussificatorNew\_internal\onnxruntime\capi\onnxruntime.dll"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn locate_onnx_mt(models_dir: &Path) -> Option<MtModelFiles> {
@@ -85,16 +70,7 @@ pub struct OpusMtTranslator {
 
 impl OpusMtTranslator {
     pub fn load(models_dir: &Path, resources_dir: &Path) -> Result<Self> {
-        let Some(dll_path) = find_onnxruntime_dll(resources_dir) else {
-            bail!("Не найден onnxruntime.dll в resources/ort/");
-        };
-        let env = if let Some(existing) = GLOBAL_ORT_ENV.get() {
-            Arc::clone(existing)
-        } else {
-            let built = Arc::new(ort::init_from(&dll_path)?.build()?);
-            let _ = GLOBAL_ORT_ENV.set(Arc::clone(&built));
-            GLOBAL_ORT_ENV.get().map(Arc::clone).unwrap_or(built)
-        };
+        let env = kotodama_ort::environment(resources_dir)?;
 
         let Some(files) = locate_onnx_mt(models_dir) else {
             bail!("ONNX-модель OPUS-MT не скачана. Нажмите «Скачать» на вкладке «Модели» или в блоке «Машинный перевод».");

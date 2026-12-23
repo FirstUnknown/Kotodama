@@ -1,0 +1,9 @@
+[package]
+name = "kotodama-ort"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ort.workspace = true

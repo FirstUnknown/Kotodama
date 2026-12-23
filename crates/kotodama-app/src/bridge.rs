@@ -2625,6 +2625,7 @@ pub(crate) async fn handle_overlay_start(state: &AppState) -> Value {
             st.live_font_scale,
             translator,
             live_hotkeys_from_settings(&st),
+            state.paths.resources_dir.clone(),
         );
     json!({ "ok": true })
 }

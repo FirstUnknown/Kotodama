@@ -4,7 +4,8 @@ pub mod translator;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-pub use translator::{find_onnxruntime_dll, locate_onnx_mt, opus_mt_onnx_specs, OpusMtTranslator};
+pub use kotodama_ort::find_onnxruntime_dll;
+pub use translator::{locate_onnx_mt, opus_mt_onnx_specs, OpusMtTranslator};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineModelStatus {

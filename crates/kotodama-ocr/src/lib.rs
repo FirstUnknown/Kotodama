@@ -1,9 +1,10 @@
 pub mod capture;
 pub mod overlay;
+pub mod paddle_ocr;
 pub mod win_ocr;
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -253,8 +254,10 @@ impl LiveOverlayController {
         font_scale: f64,
         translator: LiveTranslateFn,
         hotkeys: [Hotkey; 3],
+        resources_dir: PathBuf,
     ) {
         self.stop();
+        let use_paddle = paddle_ocr::models_present(&resources_dir);
         let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.stop_flag.lock() {
             *guard = stop.clone();
@@ -322,6 +325,7 @@ impl LiveOverlayController {
             st.paused = false;
             st.capture_excluded = handle.capture_excluded;
             st.busy_hotkeys = handle.busy_hotkeys.clone();
+            st.ocr_name = if use_paddle { "paddle".into() } else { "windows_ocr".into() };
             st.ocr_ok = check_english_ocr_available();
             st.ocr_code = if st.ocr_ok { None } else { Some("no_language".into()) };
         }
@@ -334,6 +338,7 @@ impl LiveOverlayController {
         let visual = self.visual.clone();
         let regions_by_exe = self.regions_by_exe.clone();
         let region_picking = self.region_picking.clone();
+        let resources_dir = resources_dir.clone();
         let poll_ms = (interval_sec.clamp(0.25, 3.0) * 1000.0) as u64;
 
         tokio::spawn(async move {
@@ -444,9 +449,19 @@ impl LiveOverlayController {
                 let candidate_bytes = frame.bytes.clone();
 
                 let frame_start = Instant::now();
-                let ocr_res = tokio::task::spawn_blocking(move || recognize_bgra_frame(&frame))
+                let ocr_res = {
+                    let resources_dir = resources_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if use_paddle {
+                            paddle_ocr::recognize(&frame, &resources_dir)
+                                .or_else(|_| recognize_bgra_frame(&frame))
+                        } else {
+                            recognize_bgra_frame(&frame)
+                        }
+                    })
                     .await
-                    .ok();
+                    .ok()
+                };
                 let Some(Ok(ocr_out)) = ocr_res else {
                     continue;
                 };

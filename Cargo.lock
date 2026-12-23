@@ -2210,6 +2210,7 @@ name = "kotodama-mt"
 version = "5.0.0"
 dependencies = [
  "anyhow",
+ "kotodama-ort",
  "ort",
  "serde",
  "serde_json",
@@ -2220,9 +2221,20 @@ name = "kotodama-ocr"
 version = "5.0.0"
 dependencies = [
  "anyhow",
+ "kotodama-ort",
+ "ort",
  "serde",
+ "serde_json",
  "tokio",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "kotodama-ort"
+version = "5.0.0"
+dependencies = [
+ "anyhow",
+ "ort",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@ members = [
     "crates/kotodama-tm",
     "crates/kotodama-llm",
     "crates/kotodama-mt",
+    "crates/kotodama-ort",
     "crates/kotodama-ocr",
     "crates/kotodama-engines",
     "crates/kotodama-app",
