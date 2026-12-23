@@ -177,7 +177,7 @@ impl Default for Settings {
             live_never: Vec::new(),
             live_profiles: HashMap::new(),
             live_deep: true,
-            check_updates: false,
+            check_updates: true,
             context_memory: true,
             auto_font: true,
             age_rating: "18+".to_string(),

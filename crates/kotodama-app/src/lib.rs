@@ -2,6 +2,7 @@
 
 mod bridge;
 mod pipeline;
+mod updater;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};

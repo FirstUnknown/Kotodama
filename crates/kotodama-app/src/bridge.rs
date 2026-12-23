@@ -168,6 +168,8 @@ pub async fn api_dispatch(
             serde_json::to_value(&mut res)
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
         }
+        "update_check" => crate::updater::check_update().await,
+        "update_install" => crate::updater::install_update(&app).await,
         "save_settings" => handle_save_settings(&state, args.first().cloned().unwrap_or(Value::Null)),
         "set_styles" => {
             let list = args

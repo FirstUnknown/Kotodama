@@ -1245,6 +1245,7 @@
         <button type="button" role="tab" data-settings-tab="translation" aria-controls="settings-translation" aria-selected="false">Перевод</button>
         <button type="button" role="tab" data-settings-tab="performance" aria-controls="settings-performance" aria-selected="false">Производительность</button>
         <button type="button" role="tab" data-settings-tab="additional" aria-controls="settings-theme" aria-selected="false">Дополнительно</button>
+        <button type="button" role="tab" data-settings-tab="updates" aria-controls="settings-updates" aria-selected="false">Обновления</button>
       </nav>
       <div class="quiet-settings-grid">
       <div class="card setting-group" id="settings-files">
@@ -1323,6 +1324,25 @@
           <div class="grow"><b>Своя модель GGUF</b><div class="muted small">Для опытных: любая модель llama.cpp вместо выбранного пресета из списка моделей в режиме «Нейросеть на ПК».</div>
             <div class="mono small path" id="setGguf"></div></div>
           <div class="row gap"><button class="btn ghost" id="setGgufReset">Не использовать</button><button class="btn" id="setGgufPick">Выбрать…</button></div>
+        </div>
+      </div>
+      <div class="card setting-group" id="settings-updates" hidden>
+        <div class="settings-section-head"><h2>Обновления программы</h2><p>Новые версии публикуются в GitHub Releases репозитория FirstUnknown/Kotodama.</p></div>
+        <div class="setting">
+          <div class="grow"><b>Версия Kotodama</b>
+            <div class="muted small">Текущая версия: <span class="mono" id="updateCurrentVer">—</span> · последняя: <span class="mono" id="updateLatestVer">—</span></div>
+            <div class="muted small" id="updateStatus">Нажмите «Проверить обновления».</div>
+            <div class="muted small" id="updateNotes" style="display:none; white-space:pre-wrap; margin-top:8px; max-height:220px; overflow:auto;"></div>
+          </div>
+          <div class="row gap">
+            <button type="button" class="btn ghost sm hidden" id="updateReleaseBtn"><span class="i" data-icon="link"></span>Релиз</button>
+            <button type="button" class="btn" id="updateCheckBtn"><span class="i" data-icon="refresh"></span>Проверить обновления</button>
+            <button type="button" class="btn primary hidden" id="updateInstallBtn"><span class="i" data-icon="download"></span>Скачать и установить</button>
+          </div>
+        </div>
+        <div class="setting">
+          <div class="grow"><b>Проверять обновления при запуске</b><div class="muted small">Программа будет спрашивать GitHub о новой версии и покажет уведомление. Скачивание и установка выполняются только по кнопке.</div></div>
+          <label class="switch"><input type="checkbox" id="setCheckUpdates" role="switch" aria-label="Проверять обновления при запуске"><span class="slider"></span></label>
         </div>
       </div>
       </div><!-- /quiet-settings-grid -->

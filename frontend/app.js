@@ -336,9 +336,125 @@ async function boot() {
   if (st.game_dir) detectGame(st.game_dir, true);
   updateRunState();
   api().overlay_status().then((x) => { S.liveSt = x; $("#navLiveDot").classList.toggle("hidden", !x.running); });
+  if (st.check_updates) setTimeout(() => { if (!S.updateBusy) checkUpdate(false); }, 1800);
 }
 
-async function checkUpdate() { return; }
+function renderUpdateState(info) {
+  const cur = $("#updateCurrentVer");
+  const current = String((info && info.current_version) || (S.init && S.init.version) || "").replace(/^v/i, "").replace(/-rust$/i, "");
+  if (cur) cur.textContent = current ? "v" + current : "—";
+  const latest = $("#updateLatestVer");
+  if (latest) latest.textContent = info && info.latest_version ? "v" + info.latest_version : "—";
+  const status = $("#updateStatus");
+  const installBtn = $("#updateInstallBtn");
+  const releaseBtn = $("#updateReleaseBtn");
+  const notes = $("#updateNotes");
+  if (!info) {
+    if (status) status.textContent = "Нажмите «Проверить обновления».";
+    if (installBtn) installBtn.classList.add("hidden");
+    if (releaseBtn) releaseBtn.classList.add("hidden");
+    if (notes) { notes.style.display = "none"; notes.textContent = ""; }
+    return;
+  }
+  if (status) {
+    status.textContent = info.has_update
+      ? (info.install_available
+        ? `Доступно обновление v${info.latest_version}. Установлена версия v${info.current_version}.`
+        : `Доступно обновление v${info.latest_version}, но в релизе нет подходящего Kotodama.exe с SHA-256. Скачайте его вручную со страницы релиза.`)
+      : `Установлена последняя версия v${info.latest_version}.`;
+  }
+  if (installBtn) {
+    installBtn.classList.toggle("hidden", !info.has_update);
+    installBtn.disabled = !info.install_available || !!S.updateBusy;
+    installBtn.title = info.install_available
+      ? "Скачать обновление с GitHub, проверить SHA-256 и перезапустить Kotodama"
+      : "В релизе нет подходящего Kotodama.exe";
+  }
+  if (releaseBtn) releaseBtn.classList.toggle("hidden", !info.release_url);
+  if (notes) {
+    const body = String(info.notes || "").trim();
+    notes.style.display = body ? "block" : "none";
+    notes.textContent = body;
+  }
+}
+
+async function checkUpdate(showResult = true) {
+  if (!S.init || S.updateBusy) return;
+  S.updateBusy = true;
+  const btn = $("#updateCheckBtn");
+  const status = $("#updateStatus");
+  if (btn) { btn.disabled = true; btn.classList.add("spin"); }
+  if (status) status.textContent = "Проверяю обновления на GitHub…";
+  try {
+    const info = await api().update_check();
+    if (!info || !info.ok) throw new Error((info && info.error) || "GitHub не ответил");
+    S.updateInfo = info;
+    S.updateBusy = false;
+    renderUpdateState(info);
+    if (info.has_update) toast(`Доступно обновление Kotodama v${info.latest_version}. Откройте «Настройки → Обновления».`);
+    else if (showResult) toast(`Установлена последняя версия Kotodama v${info.latest_version}.`);
+  } catch (err) {
+    S.updateBusy = false;
+    if (status) status.textContent = "Не удалось проверить обновления: " + (err && err.message ? err.message : String(err));
+    if (showResult) toast("Не удалось проверить обновления: " + (err && err.message ? err.message : String(err)), true);
+  } finally {
+    S.updateBusy = false;
+    if (btn) { btn.disabled = false; btn.classList.remove("spin"); }
+    const installBtn = $("#updateInstallBtn");
+    if (installBtn && S.updateInfo) installBtn.disabled = !S.updateInfo.install_available || !!S.updateBusy;
+  }
+}
+
+function requestUpdateInstall() {
+  const info = S.updateInfo;
+  if (!info || !info.has_update) return toast("Сначала проверьте обновления.", true);
+  if (!info.install_available) return toast("В релизе нет подходящего Kotodama.exe с SHA-256.", true);
+  if (S.running || S.busy) return toast("Дождитесь завершения текущей задачи.", true);
+  const size = info.asset_size ? ` (${(Number(info.asset_size) / 1048576).toFixed(1)} МБ)` : "";
+  confirmBox(
+    `Установить Kotodama v${info.latest_version}?`,
+    `Будет скачан Kotodama.exe${size}, проверен его SHA-256, затем программа закроется и автоматически перезапустится. Файлы игр и проекты не изменятся.`,
+    runUpdateInstall
+  );
+}
+
+async function runUpdateInstall() {
+  if (S.updateBusy) return;
+  S.updateBusy = true;
+  S.busy = true;
+  const checkBtn = $("#updateCheckBtn");
+  const installBtn = $("#updateInstallBtn");
+  const status = $("#updateStatus");
+  if (checkBtn) checkBtn.disabled = true;
+  if (installBtn) installBtn.disabled = true;
+  if (status) status.textContent = "Скачиваю обновление с GitHub и проверяю SHA-256…";
+  updateRunState();
+  try {
+    const r = await api().update_install();
+    if (!r || !r.ok) throw new Error((r && r.error) || "Не удалось установить обновление");
+    if (r.up_to_date) {
+      S.updateInfo.has_update = false;
+      S.updateInfo.latest_version = r.version || S.updateInfo.latest_version;
+      S.updateBusy = false;
+      S.busy = false;
+      renderUpdateState(S.updateInfo);
+      toast(r.message || "Установлена последняя версия.");
+      updateRunState();
+      return;
+    }
+    S.updateInfo.has_update = false;
+    if (status) status.textContent = r.message || "Обновление скачано. Перезапускаю Kotodama…";
+    toast(r.message || "Kotodama перезапускается…");
+  } catch (err) {
+    S.updateBusy = false;
+    S.busy = false;
+    if (status) status.textContent = "Не удалось установить обновление: " + (err && err.message ? err.message : String(err));
+    toast("Не удалось установить обновление: " + (err && err.message ? err.message : String(err)), true);
+    if (checkBtn) checkBtn.disabled = false;
+    if (installBtn) installBtn.disabled = false;
+    updateRunState();
+  }
+}
 
 /* ---------------- навигация ---------------- */
 
@@ -2670,6 +2786,15 @@ function fillSettings() {
       api().save_settings({ install_urm: e.target.checked });
     };
   }
+  if ($("#setCheckUpdates")) {
+    $("#setCheckUpdates").checked = st.check_updates === true;
+    $("#setCheckUpdates").onchange = (e) => {
+      S.init.settings.check_updates = e.target.checked;
+      api().save_settings({ check_updates: e.target.checked });
+      toast(e.target.checked ? "Проверка обновлений при запуске включена." : "Проверка обновлений при запуске отключена.");
+    };
+  }
+  renderUpdateState(S.updateInfo || null);
 }
 
 /* ---------------- откат ---------------- */
@@ -5598,6 +5723,7 @@ document.addEventListener("DOMContentLoaded", () => {
     translation: ["settings-translation"],
     performance: ["settings-performance"],
     additional: ["settings-theme"],
+    updates: ["settings-updates"],
   };
   const settingsTabs = $$(".quiet-settings-nav [data-settings-tab]");
   const allSettingsPanels = $$("#page-settings .setting-group, #page-settings .theme-picker-card");
@@ -5629,6 +5755,16 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
   selectSettingsTab("interface");
+
+  const updateCheckBtn = $("#updateCheckBtn");
+  if (updateCheckBtn) updateCheckBtn.addEventListener("click", () => checkUpdate(true));
+  const updateInstallBtn = $("#updateInstallBtn");
+  if (updateInstallBtn) updateInstallBtn.addEventListener("click", requestUpdateInstall);
+  const updateReleaseBtn = $("#updateReleaseBtn");
+  if (updateReleaseBtn) updateReleaseBtn.addEventListener("click", () => {
+    const url = S.updateInfo && S.updateInfo.release_url;
+    if (url) api().open_url(url);
+  });
 
   const studioSpeedSource = document.getElementById("studioSpeedStat");
   const studioSpeedMirror = document.getElementById("studioRunSpeedStat");
