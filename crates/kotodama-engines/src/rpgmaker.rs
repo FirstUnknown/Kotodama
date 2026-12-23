@@ -328,10 +328,37 @@ fn extract_event_list(list: &[Value], prefix: &str, scene: &str, out: &mut Vec<E
                     });
                 }
             }
+            // MV plugin command: YEP_GabWindow shows short floating messages
+            // ("GabText ...") without a normal Show Text command.
+            356 => {
+                if let Some(command) = params
+                    .and_then(|p| p.first())
+                    .and_then(|v| v.as_str())
+                    && let Some(text) = gab_text_from_plugin_command(command)
+                {
+                    out.push(ExtractedEntry {
+                        id: format!("{prefix}:gab:{i}"),
+                        source: text.to_string(),
+                        speaker: None,
+                        kind: "dialogue".into(),
+                        scene: scene.into(),
+                    });
+                }
+            }
             _ => {}
         }
         i += 1;
     }
+}
+
+/// Text argument of the YEP_GabWindow `GabText <message>` plugin command.
+fn gab_text_from_plugin_command(command: &str) -> Option<&str> {
+    let rest = command.trim_start().strip_prefix("GabText")?;
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let text = rest.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 pub fn inject_mv_mz(
@@ -599,6 +626,22 @@ fn inject_event_list(list: &mut [Value], prefix: &str, translations: &HashMap<St
                     changed = true;
                 }
             }
+            356 => {
+                let is_gab = list[i]
+                    .get("parameters")
+                    .and_then(|v| v.as_array())
+                    .and_then(|p| p.first())
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|command| gab_text_from_plugin_command(command).is_some());
+                if is_gab
+                    && let Some(tr) = translations.get(&format!("{prefix}:gab:{i}"))
+                    && !tr.trim().is_empty()
+                    && let Some(params) = list[i].get_mut("parameters").and_then(|v| v.as_array_mut())
+                {
+                    params[0] = Value::String(format!("GabText {}", tr.trim()));
+                    changed = true;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -812,5 +855,33 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, "Data/A.rvdata2");
         assert_eq!(entries[1].0, "Data/B.rvdata2");
+    }
+
+    #[test]
+    fn gab_text_plugin_command_is_extracted_and_injected() {
+        let mut list = vec![
+            serde_json::json!({
+                "code": 356,
+                "indent": 0,
+                "parameters": ["GabText \\C[10]Hello\\C[0] there. "]
+            }),
+            serde_json::json!({
+                "code": 356,
+                "indent": 0,
+                "parameters": ["GabFaceName portrait"]
+            }),
+        ];
+        let mut entries = Vec::new();
+        extract_event_list(&list, "ce:7", "CommonEvents.json", &mut entries);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "ce:7:gab:0");
+        assert_eq!(entries[0].source, "\\C[10]Hello\\C[0] there.");
+        assert_eq!(entries[0].kind, "dialogue");
+
+        let mut tr = HashMap::new();
+        tr.insert("ce:7:gab:0".to_string(), "\\C[10]Привет\\C[0] мир.".to_string());
+        assert!(inject_event_list(&mut list, "ce:7", &tr));
+        assert_eq!(list[0]["parameters"][0], "GabText \\C[10]Привет\\C[0] мир.");
+        assert_eq!(list[1]["parameters"][0], "GabFaceName portrait");
     }
 }
