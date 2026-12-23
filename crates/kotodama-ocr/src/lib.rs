@@ -16,6 +16,43 @@ use crate::overlay::{
 };
 use crate::win_ocr::{check_english_ocr_available, recognize_bgra_frame};
 
+const OCR_IDLE_DIFF: f64 = 0.015;
+const OCR_WATCH_DIFF: f64 = 0.0015;
+const OCR_TEXT_SETTLE: Duration = Duration::from_millis(550);
+const OCR_WATCH_AFTER_TRANSLATION: Duration = Duration::from_secs(4);
+
+fn frame_change_requires_ocr(diff: f64, watching: bool, forced: bool, confirm: bool) -> bool {
+    forced
+        || confirm
+        || diff >= if watching { OCR_WATCH_DIFF } else { OCR_IDLE_DIFF }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrTextDecision {
+    Ignore,
+    Wait,
+    Translate,
+}
+
+fn decide_ocr_text(
+    last_translated: &str,
+    pending: Option<&str>,
+    ocr_text: &str,
+    stable_for: Duration,
+    forced: bool,
+) -> OcrTextDecision {
+    if ocr_text.is_empty() || (!forced && ocr_text == last_translated) {
+        return OcrTextDecision::Ignore;
+    }
+    if forced {
+        return OcrTextDecision::Translate;
+    }
+    if pending != Some(ocr_text) || stable_for < OCR_TEXT_SETTLE {
+        return OcrTextDecision::Wait;
+    }
+    OcrTextDecision::Translate
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrStatus {
     pub running: bool,
@@ -301,6 +338,9 @@ impl LiveOverlayController {
         tokio::spawn(async move {
             let mut prev_bytes: Vec<u8> = Vec::new();
             let mut last_ocr_text = String::new();
+            let mut pending_text: Option<String> = None;
+            let mut pending_since = Instant::now();
+            let mut watch_until: Option<Instant> = None;
             let mut recent_q: VecDeque<LivePhrase> = VecDeque::with_capacity(16);
 
             while !stop.load(Ordering::SeqCst) {
@@ -369,7 +409,13 @@ impl LiveOverlayController {
                 }
 
                 let forced = force_now.swap(false, Ordering::SeqCst);
-                if !forced && frame_diff_ratio(&prev_bytes, &frame.bytes) < 0.015 {
+                let now = Instant::now();
+                let watching = pending_text.is_some()
+                    || watch_until.is_some_and(|until| now < until);
+                let pending_ready = pending_text.is_some()
+                    && now.duration_since(pending_since) >= OCR_TEXT_SETTLE;
+                let diff = frame_diff_ratio(&prev_bytes, &frame.bytes);
+                if !frame_change_requires_ocr(diff, watching, forced, pending_ready) {
                     continue;
                 }
                 let candidate_bytes = frame.bytes.clone();
@@ -385,15 +431,35 @@ impl LiveOverlayController {
                     break;
                 }
 
-                if !forced && ocr_out.text == last_ocr_text {
-                    prev_bytes = candidate_bytes;
-                    continue;
+                let ocr_text = ocr_out.text.trim().to_string();
+                let stable_elapsed = now.duration_since(pending_since);
+                match decide_ocr_text(
+                    &last_ocr_text,
+                    pending_text.as_deref(),
+                    &ocr_text,
+                    stable_elapsed,
+                    forced,
+                ) {
+                    OcrTextDecision::Ignore => {
+                        pending_text = None;
+                        prev_bytes = candidate_bytes;
+                        continue;
+                    }
+                    OcrTextDecision::Wait => {
+                        if pending_text.as_deref() != Some(ocr_text.as_str()) {
+                            pending_text = Some(ocr_text.clone());
+                            pending_since = now;
+                        }
+                        prev_bytes = candidate_bytes;
+                        continue;
+                    }
+                    OcrTextDecision::Translate => {}
                 }
 
                 let tr_start = Instant::now();
                 let tr_res = {
                     let translator = translator.clone();
-                    let src_text = ocr_out.text.clone();
+                    let src_text = ocr_text.clone();
                     tokio::task::spawn_blocking(move || translator(&src_text))
                         .await
                         .ok()
@@ -406,13 +472,15 @@ impl LiveOverlayController {
                     && !tr.trim().is_empty()
                 {
                     prev_bytes = candidate_bytes;
-                    last_ocr_text = ocr_out.text.clone();
+                    last_ocr_text = ocr_text.clone();
+                    pending_text = None;
+                    watch_until = Some(Instant::now() + OCR_WATCH_AFTER_TRANSLATION);
 
                     let tr_ms = tr_start.elapsed().as_millis() as u64;
                     let shown_ms = frame_start.elapsed().as_millis() as u64;
 
                     recent_q.push_front(LivePhrase {
-                        src: ocr_out.text.clone(),
+                        src: ocr_text.clone(),
                         tr: tr.clone(),
                     });
                     while recent_q.len() > 12 {
@@ -516,5 +584,70 @@ impl LiveOverlayController {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_frame_change_is_retried_while_text_is_unsettled() {
+        assert!(!frame_change_requires_ocr(0.005, false, false, false));
+        assert!(frame_change_requires_ocr(0.005, true, false, false));
+        assert!(frame_change_requires_ocr(0.005, false, false, true));
+        assert!(frame_change_requires_ocr(0.005, false, true, false));
+        assert!(frame_change_requires_ocr(0.02, false, false, false));
+    }
+
+    #[test]
+    fn waits_for_typewriter_text_to_settle_before_translating() {
+        let short = Duration::from_millis(200);
+        assert_eq!(
+            decide_ocr_text("", None, "Привет", short, false),
+            OcrTextDecision::Wait
+        );
+        assert_eq!(
+            decide_ocr_text("", Some("Привет"), "Привет", short, false),
+            OcrTextDecision::Wait
+        );
+        assert_eq!(
+            decide_ocr_text("", Some("Привет"), "Привет", OCR_TEXT_SETTLE, false),
+            OcrTextDecision::Translate
+        );
+        assert_eq!(
+            decide_ocr_text("", Some("Привет"), "Привет, мир", OCR_TEXT_SETTLE, false),
+            OcrTextDecision::Wait
+        );
+        assert_eq!(
+            decide_ocr_text(
+                "",
+                Some("Привет, мир"),
+                "Привет, мир",
+                OCR_TEXT_SETTLE,
+                false
+            ),
+            OcrTextDecision::Translate
+        );
+    }
+
+    #[test]
+    fn ignores_unchanged_text_unless_the_user_forced_a_retry() {
+        assert_eq!(
+            decide_ocr_text("Привет", None, "Привет", OCR_TEXT_SETTLE, false),
+            OcrTextDecision::Ignore
+        );
+        assert_eq!(
+            decide_ocr_text("Привет", None, "Привет", OCR_TEXT_SETTLE, true),
+            OcrTextDecision::Translate
+        );
+        assert_eq!(
+            decide_ocr_text("Привет", None, "", OCR_TEXT_SETTLE, true),
+            OcrTextDecision::Ignore
+        );
+        assert_eq!(
+            decide_ocr_text("", None, "Привет", Duration::from_millis(100), true),
+            OcrTextDecision::Translate
+        );
     }
 }
