@@ -805,6 +805,146 @@ pub async fn run_translation_pipeline(app: AppHandle, state: &AppState, opts: Va
     }
 }
 
+fn merge_extracted_entries(
+    mut existing: TranslationProject,
+    fresh: Vec<kotodama_engines::types::ExtractedEntry>,
+) -> TranslationProject {
+    // Merge saved translations by (source, speaker, kind, scene) so identical lines
+    // spoken by different characters / in different scenes do not overwrite each other.
+    type MergeKey = (String, String, String, String);
+    fn merge_key(source: &str, speaker: Option<&str>, kind: &str, scene: &str) -> MergeKey {
+        (
+            source.to_string(),
+            speaker.unwrap_or("").trim().to_string(),
+            kind.to_string(),
+            scene.to_string(),
+        )
+    }
+    let mut saved_by_key: HashMap<MergeKey, (String, String, String)> = HashMap::new();
+    let mut manual_extras: Vec<ProjectEntry> = Vec::new();
+    let fresh_sources: std::collections::HashSet<&str> =
+        fresh.iter().map(|e| e.source.as_str()).collect();
+    // Kept for backward compatibility: index the same data by source too, as a fallback
+    // when speaker/kind/scene differ between old and newly extracted entries.
+    let mut saved_by_source: HashMap<String, (String, String, String)> = HashMap::new();
+    for e in existing.entries {
+        if e.status == "manual" && !fresh_sources.contains(e.source.as_str()) && is_meaningful_text(&e.source) {
+            manual_extras.push(e);
+            continue;
+        }
+        if e.translation.trim().is_empty() {
+            continue;
+        }
+        let key = merge_key(&e.source, e.speaker.as_deref(), &e.kind, &e.scene);
+        let replace = match saved_by_key.get(&key) {
+            None => true,
+            Some((_, prev_status, _)) => e.status == "manual" && prev_status != "manual",
+        };
+        if replace {
+            saved_by_key.insert(key, (e.translation.clone(), e.status.clone(), e.params_sig.clone()));
+        }
+        let src_replace = match saved_by_source.get(&e.source) {
+            None => true,
+            Some((_, prev_status, _)) => e.status == "manual" && prev_status != "manual",
+        };
+        if src_replace {
+            saved_by_source.insert(e.source.clone(), (e.translation, e.status, e.params_sig));
+        }
+    }
+    let mut merged: Vec<ProjectEntry> = fresh
+        .into_iter()
+        .map(|e| {
+            let key = merge_key(&e.source, e.speaker.as_deref(), &e.kind, &e.scene);
+            let (tr, st, sig) = saved_by_key
+                .get(&key)
+                .cloned()
+                .or_else(|| saved_by_source.get(&e.source).cloned())
+                .unwrap_or_else(|| (String::new(), "pending".into(), String::new()));
+            ProjectEntry {
+                id: e.id,
+                source: e.source,
+                translation: tr,
+                speaker: e.speaker,
+                kind: e.kind,
+                scene: e.scene,
+                status: st,
+                params_sig: sig,
+            }
+        })
+        .collect();
+    merged.extend(manual_extras);
+    existing.entries = merged;
+    existing
+}
+
+/// Extract text into project.json only: no translator, no game files are touched.
+pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Value> {
+    let det = detect_game(Path::new(game_dir_str));
+    if !det.ok {
+        bail!("{}", det.error.unwrap_or_else(|| "Игра не распознана".into()));
+    }
+    let game_path = PathBuf::from(&det.path);
+    let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game_path);
+    let existing = TranslationProject::load(&proj_dir).ok();
+    let fresh = extract_entries(&game_path, det.engine_id)?;
+    if fresh.is_empty() {
+        bail!("В игре не найдено переводимых строк.");
+    }
+    let mut project = match existing {
+        Some(existing) => merge_extracted_entries(existing, fresh),
+        None => {
+            let mode = state
+                .settings
+                .lock()
+                .map(|s| s.mode.clone())
+                .unwrap_or_else(|_| "local".into());
+            TranslationProject {
+                game_dir: det.path.clone(),
+                game_name: det.name.clone(),
+                engine: det.engine.clone(),
+                mode,
+                entries: fresh
+                    .into_iter()
+                    .map(|e| ProjectEntry {
+                        id: e.id,
+                        source: e.source,
+                        translation: String::new(),
+                        speaker: e.speaker,
+                        kind: e.kind,
+                        scene: e.scene,
+                        status: "pending".into(),
+                        params_sig: String::new(),
+                    })
+                    .collect(),
+                forced_glossary: HashMap::new(),
+                character_genders: HashMap::new(),
+            }
+        }
+    };
+    {
+        let mut all_pairs: Vec<(&str, &str)> = Vec::with_capacity(project.entries.len());
+        for e in &project.entries {
+            let spk = split_rpg_speaker_header(&e.source)
+                .map(|h| h.speaker.trim())
+                .or(e.speaker.as_deref())
+                .unwrap_or("");
+            all_pairs.push((spk, e.source.as_str()));
+        }
+        infer_and_seed_genders(&all_pairs, &mut project.character_genders);
+    }
+    project.save(&proj_dir)?;
+    let total = project.entries.len();
+    let translated = project.entries.iter().filter(|e| !e.translation.trim().is_empty()).count();
+    let pending = total.saturating_sub(translated);
+    Ok(json!({
+        "ok": true,
+        "total": total,
+        "translated": translated,
+        "pending": pending,
+        "message": format!("Текст извлечён: {total} строк, {pending} ждут перевода."),
+    }))
+}
+
 async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) -> Result<()> {
     state.cancel_flag.store(false, Ordering::SeqCst);
 
@@ -857,71 +997,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             && let Ok(fresh) = extract_entries(&game_path, det.engine_id)
             && !fresh.is_empty()
         {
-            // Merge saved translations by (source, speaker, kind, scene) so identical lines
-            // spoken by different characters / in different scenes do not overwrite each other.
-            type MergeKey = (String, String, String, String);
-            fn merge_key(source: &str, speaker: Option<&str>, kind: &str, scene: &str) -> MergeKey {
-                (
-                    source.to_string(),
-                    speaker.unwrap_or("").trim().to_string(),
-                    kind.to_string(),
-                    scene.to_string(),
-                )
-            }
-            let mut saved_by_key: HashMap<MergeKey, (String, String, String)> = HashMap::new();
-            let mut manual_extras: Vec<ProjectEntry> = Vec::new();
-            let fresh_sources: std::collections::HashSet<&str> =
-                fresh.iter().map(|e| e.source.as_str()).collect();
-            // Kept for backward compatibility: index the same data by source too, as a fallback
-            // when speaker/kind/scene differ between old and newly extracted entries.
-            let mut saved_by_source: HashMap<String, (String, String, String)> = HashMap::new();
-            for e in existing.entries {
-                if e.status == "manual" && !fresh_sources.contains(e.source.as_str()) && is_meaningful_text(&e.source) {
-                    manual_extras.push(e);
-                    continue;
-                }
-                if e.translation.trim().is_empty() {
-                    continue;
-                }
-                let key = merge_key(&e.source, e.speaker.as_deref(), &e.kind, &e.scene);
-                let replace = match saved_by_key.get(&key) {
-                    None => true,
-                    Some((_, prev_status, _)) => e.status == "manual" && prev_status != "manual",
-                };
-                if replace {
-                    saved_by_key.insert(key, (e.translation.clone(), e.status.clone(), e.params_sig.clone()));
-                }
-                let src_replace = match saved_by_source.get(&e.source) {
-                    None => true,
-                    Some((_, prev_status, _)) => e.status == "manual" && prev_status != "manual",
-                };
-                if src_replace {
-                    saved_by_source.insert(e.source.clone(), (e.translation, e.status, e.params_sig));
-                }
-            }
-            let mut merged: Vec<ProjectEntry> = fresh
-                .into_iter()
-                .map(|e| {
-                    let key = merge_key(&e.source, e.speaker.as_deref(), &e.kind, &e.scene);
-                    let (tr, st, sig) = saved_by_key
-                        .get(&key)
-                        .cloned()
-                        .or_else(|| saved_by_source.get(&e.source).cloned())
-                        .unwrap_or_else(|| (String::new(), "pending".into(), String::new()));
-                    ProjectEntry {
-                        id: e.id,
-                        source: e.source,
-                        translation: tr,
-                        speaker: e.speaker,
-                        kind: e.kind,
-                        scene: e.scene,
-                        status: st,
-                        params_sig: sig,
-                    }
-                })
-                .collect();
-            merged.extend(manual_extras);
-            existing.entries = merged;
+            existing = merge_extracted_entries(existing, fresh);
         } else {
             // Fallback cleanup when re-extraction is unavailable
             existing.entries.retain(|e| {
@@ -3018,5 +3094,106 @@ mod tests {
         assert_eq!(studio_export_project_csv(&state, &other_path)["ok"], false);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_only_saves_project_without_touching_game_files() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_extract_only_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let game = base.join("DemoGame");
+        let data = game.join("www").join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("System.json"), json!({"gameTitle": "Demo", "terms": {}}).to_string()).unwrap();
+        fs::write(data.join("CommonEvents.json"), "[]").unwrap();
+        let map = json!({"displayName": "", "events": [{"pages": [{"list": [
+            {"code": 356, "indent": 0, "parameters": ["GabText Hello bubble"]}
+        ]}]}]});
+        let map_path = data.join("Map001.json");
+        let original_map = map.to_string();
+        fs::write(&map_path, &original_map).unwrap();
+        let paths = KotodamaPaths {
+            app_root: base.clone(),
+            data_dir: base.clone(),
+            cache_dir: base.join("cache"),
+            logs_dir: base.join("logs"),
+            models_dir: base.join("models"),
+            patches_dir: base.join("patches"),
+            projects_dir: base.join("projects"),
+            tools_dir: base.join("tools"),
+            resources_dir: base.join("resources"),
+        };
+        let state = AppState {
+            paths,
+            settings: std::sync::Mutex::new(Settings::default()),
+            active_styles: std::sync::Mutex::new(Vec::new()),
+            bypass_tm_read: std::sync::Mutex::new(false),
+            llm_client: crate::LlmClient::new(),
+            llama_server: Arc::new(tokio::sync::Mutex::new(None)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            live_overlay: Arc::new(crate::LiveOverlayController::new()),
+        };
+        let path = game.display().to_string();
+        let result = extract_project_only(&state, &path).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["pending"], 2);
+        assert_eq!(result["translated"], 0);
+        let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game);
+        let project = TranslationProject::load(&proj_dir).unwrap();
+        let bubble = project.entries.iter().find(|e| e.source == "Hello bubble").unwrap();
+        assert!(bubble.translation.is_empty());
+        assert_eq!(fs::read_to_string(&map_path).unwrap(), original_map);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_merge_keeps_translations_and_adds_new_rows() {
+        let existing = TranslationProject {
+            game_dir: "C:/Games/Demo".into(),
+            game_name: "Demo".into(),
+            engine: "RPG Maker MV/MZ".into(),
+            mode: "local".into(),
+            entries: vec![ProjectEntry {
+                id: "map:Map001.json:1:0:gab:0".into(),
+                source: "Hello bubble".into(),
+                translation: "Привет".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "Map001.json".into(),
+                status: "manual".into(),
+                params_sig: String::new(),
+            }],
+            forced_glossary: HashMap::new(),
+            character_genders: HashMap::new(),
+        };
+        let fresh = vec![
+            kotodama_engines::types::ExtractedEntry {
+                id: "map:Map001.json:1:0:gab:0".into(),
+                source: "Hello bubble".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "Map001.json".into(),
+            },
+            kotodama_engines::types::ExtractedEntry {
+                id: "map:Map001.json:1:0:gab:5".into(),
+                source: "New bubble".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "Map001.json".into(),
+            },
+        ];
+        let merged = merge_extracted_entries(existing, fresh);
+        assert_eq!(merged.entries.len(), 2);
+        assert_eq!(merged.entries[0].translation, "Привет");
+        assert_eq!(merged.entries[0].status, "manual");
+        assert_eq!(merged.entries[1].source, "New bubble");
+        assert!(merged.entries[1].translation.is_empty());
+        assert_eq!(merged.entries[1].status, "pending");
     }
 }

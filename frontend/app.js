@@ -115,6 +115,7 @@ const ICONS = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
   pen: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  "file-text": '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   "folder-open": '<path d="M3 17V7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1"/><path d="M3 17l2.5-5.6A2 2 0 0 1 7.3 10H21l-2.7 7.8A2 2 0 0 1 16.4 19H5a2 2 0 0 1-2-2Z"/>',
   cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx=".6"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
@@ -1511,6 +1512,8 @@ function updateRunState() {
   $("#previewBtn").disabled = !can || S.busy;
   $("#restoreBtn").disabled = !(S.game && S.game.russified) || S.busy;
   const hasTrans = !!(S.game && (S.game.russified || S.game.total || S.game.intact === false));
+  const extractBtn = $("#quickExtractTextBtn");
+  if (extractBtn) extractBtn.disabled = !S.game || S.running || S.busy;
   if ($("#retranslateBtn")) $("#retranslateBtn").disabled = !can || !hasTrans || S.busy;
   if ($("#deleteTranslationBtn")) $("#deleteTranslationBtn").disabled = !hasTrans || S.busy;
   const exp = $("#exportBtn");
@@ -1745,6 +1748,46 @@ function handleStartBtnClick() {
   openStartActionModal();
 }
 
+async function extractProjectTextOnly() {
+  if (!S.game) return toast("Сначала выберите игру.", true);
+  if (S.running || S.busy) return toast("Дождитесь завершения текущей задачи.", true);
+  const path = S.game.path;
+  const btn = $("#quickExtractTextBtn");
+  const oldHtml = btn ? btn.innerHTML : "";
+  S.busy = true;
+  if (btn) {
+    btn.innerHTML = `${icon("refresh")}<span>Извлекаю…</span>`;
+    btn.disabled = true;
+  }
+  updateRunState();
+  setKitsuMsg("Извлекаю текст игры для перевода…", false);
+  try {
+    const r = await api().extract_project(path);
+    if (!r || !r.ok) throw new Error((r && r.error) || "Не удалось извлечь текст");
+    if (S.game && samePath(S.game.path, path)) {
+      await detectGame(path, true);
+      await loadProjectProgress(path);
+      if ($("#page-editor").classList.contains("active") && typeof loadStringEditor === "function") {
+        await loadStringEditor();
+      }
+    }
+    const message = `Текст извлечён: ${Number(r.total || 0).toLocaleString("ru-RU")} строк · ${Number(r.pending || 0).toLocaleString("ru-RU")} ждут перевода.`;
+    toast(message);
+    setKitsuMsg(message, false);
+    log("Извлечение текста: " + message);
+  } catch (err) {
+    toast("Не удалось извлечь текст: " + (err && err.message ? err.message : String(err)), true);
+  } finally {
+    S.busy = false;
+    if (btn) {
+      btn.innerHTML = oldHtml;
+      btn.disabled = false;
+      paintIcons(btn);
+    }
+    updateRunState();
+  }
+}
+
 async function openStartActionModal() {
   if (!S.game || S.running) return;
   const modal = $("#startActionModal");
@@ -1807,6 +1850,14 @@ async function openStartActionModal() {
       badgeClass: "",
       desc: "Оценить качество перевода, полов персонажей и выбранного стиля без изменения файлов игры.",
       run: () => openPreview(0),
+    });
+    actions.push({
+      id: "extract_only",
+      title: "Только извлечь текст",
+      badge: "Без перевода",
+      badgeClass: "",
+      desc: "Создать проект перевода и показать строки в редакторе, не запуская нейросеть и не изменяя файлы игры.",
+      run: () => extractProjectTextOnly(),
     });
   } else {
     const recContinue = pv.pending_only > 0 && pv.stale_changed === 0;
@@ -5764,6 +5815,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // ==========================================
   // KOTODAMA 4.5: QUICK ACTION BAR & MODALS
   // ==========================================
+  const qExtract = $("#quickExtractTextBtn");
+  if (qExtract) qExtract.addEventListener("click", extractProjectTextOnly);
+
   const qLore = $("#quickLoreScanBtn");
   if (qLore) qLore.addEventListener("click", openLoreScanner);
 

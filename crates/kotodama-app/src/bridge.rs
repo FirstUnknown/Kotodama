@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::pipeline::{
-    apply_glossary_preserving_tags, build_refresh_preview, reinject_project, resolve_llm_endpoint,
+    apply_glossary_preserving_tags, build_refresh_preview, extract_project_only, reinject_project, resolve_llm_endpoint,
     restore_game_full, run_preview, run_translation_pipeline, studio_export_project_csv,
     studio_get_characters_and_glossary, studio_get_project_strings, studio_get_untranslated,
     studio_import_missed_strings, studio_import_project_csv, studio_save_characters_and_glossary,
@@ -984,6 +984,13 @@ pub async fn api_dispatch(
                 "counts": project.get("counts").cloned().unwrap_or_else(|| json!({})),
                 "error": project.get("error").cloned().unwrap_or_else(|| json!("")),
             })
+        }
+        "extract_project" => {
+            let path = arg_str(&args, 0).unwrap_or_default();
+            match extract_project_only(&state, &path) {
+                Ok(result) => result,
+                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            }
         }
         "project_glossary_list" => {
             let path = arg_str(&args, 0).unwrap_or_default();
