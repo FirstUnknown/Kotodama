@@ -180,7 +180,8 @@ const S = {
   running: false, busy: false, hw: null, stage: null, downloads: {},
   lib: { games: [], status: "all", engine: "all", service: "all", search: "", loaded: false, scanning: false, scannedAt: 0, current: null },
   imp: null,
-  liveTimer: null, liveSt: null,
+  liveTimer: null, liveSt: null, livePollToken: 0, liveRefreshing: false,
+  liveSliderPending: {}, liveSliderSeq: 0,
 };
 
 const KITSU_TIPS = [
@@ -285,58 +286,123 @@ function initKitsuTips() {
 
 /* ---------------- запуск ---------------- */
 
-window.addEventListener("pywebviewready", boot);
+let bootStarted = false;
+
+window.addEventListener("pywebviewready", () => { boot(); });
 if (!window.pywebview) {
   setTimeout(() => {
-    if (!window.pywebview) {
-      window.pywebview = {
-        api: {
-          init: async () => ({ version: "4.5", settings: { mode: "local", local_gpu: true, cloud_provider: "deepseek" } }),
-          hardware: async () => ({ ram_gb: 32, gpu_known: true, recommended: "qwen2.5-14b", gpus: [{ name: "NVIDIA GeForce RTX 4080", vram_gb: 16 }] }),
-          overlay_status: async () => ({ running: false }),
-          detect: async (path) => ({ ok: true, name: "Voreocracy", engine: "Ren'Py 8", path: "C:\\Games\\Voreocracy", russified: false }),
-          library_list: async () => ({ ok: true, games: [] }),
-          models_list: async () => ({ ok: true, installed: [], available: [] }),
-          glossary_get: async () => ({ ok: true, entries: {} }),
-          fonts_list: async () => ({ ok: true, fonts: [] }),
-          queue_list: async () => ({ ok: true, queue: { items: [] } }),
-          download_machine: async () => ({ ok: true }),
-          urm_status: async () => ({ installed: false })
-        }
-      };
-      boot();
+    if (window.pywebview) return;
+    const devMock = new URLSearchParams(window.location.search).get("mock") === "1";
+    if (!devMock) {
+      showBootError(new Error("Мост приложения (window.pywebview) недоступен. Запустите Kotodama через Kotodama.exe, а не открывайте index.html в браузере."));
+      return;
     }
+    console.warn("Kotodama: включён dev-mock API (?mock=1) — данные вымышленные.");
+    window.pywebview = {
+      api: {
+        init: async () => ({ version: "4.5", settings: { mode: "local", local_gpu: true, cloud_provider: "deepseek" } }),
+        hardware: async () => ({ ram_gb: 32, gpu_known: true, recommended: "qwen2.5-14b", gpus: [{ name: "NVIDIA GeForce RTX 4080", vram_gb: 16 }] }),
+        overlay_status: async () => ({ running: false }),
+        detect: async (path) => ({ ok: true, name: "Voreocracy", engine: "Ren'Py 8", path: "C:\\Games\\Voreocracy", russified: false }),
+        library_list: async () => ({ ok: true, games: [] }),
+        models_list: async () => ({ ok: true, installed: [], available: [] }),
+        glossary_get: async () => ({ ok: true, entries: {} }),
+        fonts_list: async () => ({ ok: true, fonts: [] }),
+        queue_list: async () => ({ ok: true, queue: { items: [] } }),
+        download_machine: async () => ({ ok: true }),
+        urm_status: async () => ({ installed: false })
+      }
+    };
+    boot();
   }, 200);
 }
 
-async function boot() {
-  paintIcons();
-  initKitsuTips();
-  initThemes();
-  initStylePresets();
-  S.init = await api().init();
-  setKitsuMsg("Архивариус Кицу готова! Выберите игру для локализации.");
-  const st = S.init.settings;
-  $("#ver").textContent = S.init.version;
-  $("#aboutVer").textContent = S.init.version || "4.5";
-  if ($("#aboutVer2")) $("#aboutVer2").textContent = S.init.version || "4.5";
-  S.mode = ["machine", "local", "cloud"].includes(st.mode) ? st.mode : "machine";
-  S.provider = st.cloud_provider || "deepseek";
-  S.preset = st.local_model || null;
-  $("#useGpu").checked = st.local_gpu !== false;
+function hideBootError() {
+  const box = document.getElementById("bootError");
+  if (box) box.remove();
+}
 
-  bindUi();
-  renderProviders();
-  applyProvider(S.provider, true);
-  renderMachine();
-  renderPresets();
-  selectMode(S.mode, true);
-  fillSettings();
-  loadHardware();
-  if (st.game_dir) detectGame(st.game_dir, true);
-  updateRunState();
-  api().overlay_status().then((x) => { S.liveSt = x; $("#navLiveDot").classList.toggle("hidden", !x.running); });
-  if (st.check_updates) setTimeout(() => { if (!S.updateBusy) checkUpdate(false); }, 1800);
+function showBootError(error) {
+  const message = error && error.message ? error.message : String(error || "Неизвестная ошибка");
+  let box = document.getElementById("bootError");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "bootError";
+    box.setAttribute("role", "alert");
+    box.style.cssText = "position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(6,8,14,.94);color:#e8ecf6;text-align:center;";
+    const card = document.createElement("div");
+    card.style.cssText = "max-width:560px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:16px;background:#0d111b;font-family:inherit;";
+    const title = document.createElement("h2");
+    title.textContent = "Kotodama не удалось запуститься";
+    title.style.cssText = "margin:0 0 10px;font-size:20px;";
+    const text = document.createElement("p");
+    text.id = "bootErrorText";
+    text.style.cssText = "margin:0 0 18px;color:#aab3c5;line-height:1.5;white-space:pre-wrap;";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn primary";
+    retry.textContent = "Перезапустить";
+    retry.addEventListener("click", () => { window.location.reload(); });
+    card.appendChild(title);
+    card.appendChild(text);
+    card.appendChild(retry);
+    box.appendChild(card);
+    document.body.appendChild(box);
+  }
+  box.style.display = "flex";
+  const textEl = document.getElementById("bootErrorText");
+  if (textEl) textEl.textContent = "Ошибка: " + message + "\nЕсли проблема повторяется, перезапустите Kotodama.";
+}
+
+async function boot() {
+  if (bootStarted) return;
+  bootStarted = true;
+  hideBootError();
+  try {
+    paintIcons();
+    // Canonical button markup is cached before the first save and reused to
+    // restore a button after a superseded request; capture it after icons exist.
+    if ($("#untranslatedSave")) untranslatedSaveButtonHtml = $("#untranslatedSave").innerHTML;
+    if ($("#charactersSave")) charactersSaveButtonHtml = $("#charactersSave").innerHTML;
+    initKitsuTips();
+    initThemes();
+    initStylePresets();
+    S.init = await api().init();
+    if (!S.init) throw new Error("Приложение не вернуло начальные настройки");
+    setKitsuMsg("Архивариус Кицу готова! Выберите игру для локализации.");
+    const st = S.init.settings || {};
+    $("#ver").textContent = S.init.version;
+    $("#aboutVer").textContent = S.init.version || "4.5";
+    if ($("#aboutVer2")) $("#aboutVer2").textContent = S.init.version || "4.5";
+    S.mode = ["machine", "local", "cloud"].includes(st.mode) ? st.mode : "machine";
+    S.provider = st.cloud_provider || "deepseek";
+    S.preset = st.local_model || null;
+    $("#useGpu").checked = st.local_gpu !== false;
+
+    bindUi();
+    renderProviders();
+    applyProvider(S.provider, true);
+    renderMachine();
+    renderPresets();
+    selectMode(S.mode, true);
+    fillSettings();
+    loadHardware().catch((err) => {
+      console.warn("Kotodama: не удалось опросить оборудование:", err);
+      const hwText = $("#hwText");
+      if (hwText) hwText.textContent = "Не удалось опросить оборудование компьютера.";
+    });
+    if (st.game_dir) detectGame(st.game_dir, true);
+    updateRunState();
+    api().overlay_status().then((x) => {
+      S.liveSt = x;
+      const dot = $("#navLiveDot");
+      if (dot) dot.classList.toggle("hidden", !x.running);
+    }).catch((err) => console.warn("Kotodama: не удалось получить состояние Live:", err));
+    if (st.check_updates) setTimeout(() => { if (!S.updateBusy) checkUpdate(false); }, 1800);
+  } catch (err) {
+    bootStarted = false;
+    showBootError(err);
+  }
 }
 
 function renderUpdateState(info) {
@@ -908,13 +974,27 @@ function bindUi() {
     if (S.liveSt && S.liveSt.settings) S.liveSt.settings.live_mode = b.dataset.mode;
     renderLiveSettings();
   }));
-  const liveRange = (id, key) => $(id).addEventListener("input", (e) => {
-    const v = +e.target.value / 100;
-    if (S.liveSt && S.liveSt.settings) S.liveSt.settings[key] = v;
-    renderLiveSettings();
-    clearTimeout(S["t_" + key]);
-    S["t_" + key] = setTimeout(() => api().overlay_settings({ [key]: v }), 250);
-  });
+  const liveRange = (id, key) => {
+    const input = $(id);
+    if (!input) return;
+    input.addEventListener("input", (e) => {
+      const v = +e.target.value / 100;
+      if (S.liveSt && S.liveSt.settings) S.liveSt.settings[key] = v;
+      const seq = ++S.liveSliderSeq;
+      S.liveSliderPending[key] = { value: v, seq };
+      renderLiveSettings();
+      clearTimeout(S["t_" + key]);
+      S["t_" + key] = setTimeout(() => {
+        api().overlay_settings({ [key]: v }).then((r) => {
+          if (r && r.ok === false) throw new Error((r && r.error) || "Не удалось сохранить настройку");
+        }).catch((err) => {
+          // Drop the optimistic value so the next poll restores the server's.
+          if (S.liveSliderPending[key] && S.liveSliderPending[key].seq === seq) delete S.liveSliderPending[key];
+          toast("Не удалось сохранить настройку: " + (err && err.message ? err.message : err), true);
+        });
+      }, 250);
+    });
+  };
   liveRange("#liveScale", "live_font_scale");
   liveRange("#liveOpacity", "live_opacity");
   $("#liveDeep").addEventListener("change", async (e) => {
@@ -1225,8 +1305,12 @@ function addStudioStreamRow(entry, autoScroll = true) {
 async function pickGame() {
   const d = await api().pick_folder();
   if (!d) return;
+  // This intent is now the newest game selection; a detect started after it
+  // (e.g. a library click) must win and this flow must stop.
+  const selectionToken = beginGameSelection();
   try {
     const det = await api().detect(d);
+    if (selectionToken !== gameSelectionSeq) return;
     if (det && det.ok) {
       await detectGame(d, true);
       return;
@@ -1234,6 +1318,7 @@ async function pickGame() {
     // The library scanner also accepts games with an .exe that use unsupported engines:
     // they can still be played with the live-translation overlay from "Мои игры".
     const add = await api().library_add(d);
+    if (selectionToken !== gameSelectionSeq) return;
     if (add && add.ok && add.game) {
       upsertGame(add.game);
       S.heroSelectedGame = add.game;
@@ -1245,13 +1330,53 @@ async function pickGame() {
     toast((add && add.error) || (det && det.error) || "Не удалось добавить игру из выбранной папки.", true);
   } catch (err) {
     toast("Не удалось добавить игру: " + err, true);
+  } finally {
+    endGameSelection();
   }
 }
 
-async function detectGame(path, quiet = false) {
-  const r = await api().detect(path);
-  if (!r.ok) {
-    if (!quiet) toast(r.error, true);
+let detectGameSeq = 0;
+let gameSelectionSeq = 0;
+let pendingGameSelections = 0;
+
+function beginGameSelection() {
+  gameSelectionSeq++;
+  pendingGameSelections++;
+  return gameSelectionSeq;
+}
+
+function endGameSelection() {
+  pendingGameSelections = Math.max(0, pendingGameSelections - 1);
+}
+
+async function detectGame(path, quiet = false, options = null) {
+  const background = !!(options && options.background);
+  // Background refreshes must yield to an explicit click that is still resolving.
+  if (background && pendingGameSelections > 0) return false;
+  const selectionToken = background ? null : beginGameSelection();
+  try {
+    return await detectGameRequest(path, quiet, background, selectionToken);
+  } finally {
+    if (!background) endGameSelection();
+  }
+}
+
+async function detectGameRequest(path, quiet, background, selectionToken) {
+  // Only the most recent request for the latest explicit selection may touch
+  // S.game / the Studio UI. A slow detect() response for an older game is ignored.
+  const token = ++detectGameSeq;
+  const isCurrent = () => token === detectGameSeq &&
+    (background || selectionToken === gameSelectionSeq);
+  let r;
+  try {
+    r = await api().detect(path);
+  } catch (err) {
+    if (isCurrent() && !quiet) toast("Не удалось определить игру: " + (err && err.message ? err.message : err), true);
+    return false;
+  }
+  if (!isCurrent()) return false;
+  if (!r || !r.ok) {
+    if (!quiet) toast((r && r.error) || "Не удалось определить игру", true);
     S.game = null;
     S.projectCounts = null;
     const progCard = $("#studioProjectProgress");
@@ -1288,6 +1413,8 @@ async function detectGame(path, quiet = false) {
   $("#gameChips").innerHTML = chips.join("");
   if (r.engine && r.engine.toLowerCase().includes("ren'py")) {
     api().urm_status(path).then(st => {
+      // The user may have picked another game while URM was being checked.
+      if (!isCurrent() || !S.game || !samePath(S.game.path, path)) return;
       if (st && st.installed) {
         const c = $("#gameChips");
         if (c && !c.innerHTML.includes("Чит-мод URM")) {
@@ -1356,16 +1483,19 @@ async function detectGame(path, quiet = false) {
   loadProjectProgress(path);
   try {
     const se = await api().get_stream_entries(path);
+    if (!isCurrent()) return false;
     if (se && se.ok && se.entries && se.entries.length > 0) {
       renderStudioStream(se.entries);
     } else {
       renderStudioEmpty(gameTitle, tot);
     }
   } catch (err) {
+    if (!isCurrent()) return false;
     renderStudioEmpty(gameTitle, tot);
   }
 
   updateRunState();
+  return true;
 }
 
 /* ---------------- способы перевода ---------------- */
@@ -1555,20 +1685,28 @@ async function storeKey() {
 async function refreshModels() {
   const btn = $("#refreshModels");
   btn.classList.add("spin");
-  const r = await api().list_models(S.provider, $("#cloudUrl").value.trim(), $("#cloudKey").value.trim());
-  btn.classList.remove("spin");
-  if (!r.ok) { $("#modelHint").textContent = "Не удалось получить список: " + r.error; return; }
-  $("#modelList").innerHTML = r.models.map((m) => `<option value="${esc(m)}">`).join("");
-  const cur = $("#cloudModel").value.trim();
-  if (r.models.length && (!cur || !r.models.includes(cur))) {
-    $("#cloudModel").value = r.models[0];
-    saveCloud();
+  try {
+    const r = await api().list_models(S.provider, $("#cloudUrl").value.trim(), $("#cloudKey").value.trim());
+    if (!r || !r.ok) {
+      $("#modelHint").textContent = "Не удалось получить список: " + ((r && r.error) || "ошибка запроса");
+      return;
+    }
+    $("#modelList").innerHTML = r.models.map((m) => `<option value="${esc(m)}">`).join("");
+    const cur = $("#cloudModel").value.trim();
+    if (r.models.length && (!cur || !r.models.includes(cur))) {
+      $("#cloudModel").value = r.models[0];
+      saveCloud();
+    }
+    renderModelPick(r.models);
+    const n = r.models.length;
+    $("#modelHint").textContent = !n ? "Провайдер не вернул список моделей — впишите имя вручную."
+      : n <= MODEL_PICKS ? `Доступно моделей: ${n}, подходящие для перевода — первыми.`
+        : `Доступно моделей: ${n}. Здесь ${MODEL_PICKS} подходящих для перевода, остальные — начните вводить имя в поле.`;
+  } catch (err) {
+    $("#modelHint").textContent = "Не удалось получить список: " + (err && err.message ? err.message : err);
+  } finally {
+    btn.classList.remove("spin");
   }
-  renderModelPick(r.models);
-  const n = r.models.length;
-  $("#modelHint").textContent = !n ? "Провайдер не вернул список моделей — впишите имя вручную."
-    : n <= MODEL_PICKS ? `Доступно моделей: ${n}, подходящие для перевода — первыми.`
-      : `Доступно моделей: ${n}. Здесь ${MODEL_PICKS} подходящих для перевода, остальные — начните вводить имя в поле.`;
 }
 
 // Модели провайдера кнопками: подсказки поля фильтруются по уже вписанному имени, и выбрав одну
@@ -1592,10 +1730,15 @@ async function testCloud() {
   const out = $("#testResult");
   out.className = "test-result muted";
   out.textContent = "Проверяю…";
-  await storeKey();
-  const r = await api().test_cloud(S.provider, $("#cloudUrl").value.trim(), $("#cloudModel").value.trim(), $("#cloudKey").value.trim());
-  out.className = "test-result " + (r.ok ? "ok" : "err");
-  out.textContent = r.ok ? "Работает: «" + r.sample + "»" : r.error;
+  try {
+    await storeKey();
+    const r = await api().test_cloud(S.provider, $("#cloudUrl").value.trim(), $("#cloudModel").value.trim(), $("#cloudKey").value.trim());
+    out.className = "test-result " + (r && r.ok ? "ok" : "err");
+    out.textContent = r && r.ok ? "Работает: «" + r.sample + "»" : ((r && r.error) || "Не удалось проверить подключение");
+  } catch (err) {
+    out.className = "test-result err";
+    out.textContent = "Ошибка проверки: " + (err && err.message ? err.message : err);
+  }
 }
 
 /* ---------------- запуск ---------------- */
@@ -1897,7 +2040,8 @@ async function extractProjectTextOnly() {
     const r = await api().extract_project(path);
     if (!r || !r.ok) throw new Error((r && r.error) || "Не удалось извлечь текст");
     if (S.game && samePath(S.game.path, path)) {
-      await detectGame(path, true);
+      const detected = await detectGame(path, true);
+      if (!detected || !S.game || !samePath(S.game.path, path)) return;
       await loadProjectProgress(path);
       if ($("#page-editor").classList.contains("active") && typeof loadStringEditor === "function") {
         await loadStringEditor();
@@ -2082,8 +2226,15 @@ async function openStartActionModal() {
   });
 }
 
-async function start(extraOpts = null) {
+async function start(extraOpts = null, expectedPath = null) {
   const safeExtra = (extraOpts && typeof extraOpts === "object" && !(extraOpts instanceof Event)) ? extraOpts : null;
+  const wantedPath = expectedPath || (S.game && S.game.path) || "";
+  const targetSelected = () => !!wantedPath && !!S.game && samePath(S.game.path, wantedPath);
+  if (!targetSelected()) {
+    S.reuseNext = false;
+    S.forceFreshNext = false;
+    return false;
+  }
   if (S.running && !safeExtra) {
     api().cancel_task();
     const startBtnTxt = $("#startBtnText");
@@ -2094,12 +2245,18 @@ async function start(extraOpts = null) {
   }
   if (!S.game) return;
   await storeKey();
+  if (!targetSelected()) {
+    S.reuseNext = false;
+    S.forceFreshNext = false;
+    return false;
+  }
   const opts = {
     ...buildBaseRunOpts(),
     reuse: !!(S.game.russified && S.game.intact === false) || !!S.reuseNext,
     force_fresh: !!S.forceFreshNext,
     ...(safeExtra || {}),
   };
+  opts.game_dir = wantedPath;
   S.reuseNext = false;
   S.forceFreshNext = false;
   if (!opts.reuse && !opts.force_fresh && !opts.target_ids && !opts.refresh_mode) {
@@ -2116,6 +2273,8 @@ async function start(extraOpts = null) {
       opts.force_fresh = pick === "alt";
     }
   }
+  // The user may have switched games while the confirmation/warning was open.
+  if (!targetSelected()) return false;
   setKitsuMsg("Колдую над свитками... Задействую нейросеть Kotodama!");
   const r = await api().start(opts);
   if (!r || !r.ok) return toast((r && r.error) || "Не удалось запустить русификацию", true);
@@ -2819,13 +2978,16 @@ function fillSettings() {
 function restoreGame(path, fromResult = false) {
   if (!path) return;
   confirmBox("Откатить перевод Kotodama?", "Игре вернутся оригинальные файлы, все изменения будут удалены. Перевод сохранится в программе — повторный перевод будет быстрым.", async () => {
+    const selectionAtStart = gameSelectionSeq;
     const r = await api().restore(path);
     const msg = (r && r.notes && r.notes.length)
       ? r.notes.join(" ")
       : (r && r.ok ? (r.message || "Перевод откачен") : ((r && r.error) || "Ошибка отката"));
     toast(msg, !(r && r.ok));
     if (fromResult) { S.running = false; showPage("main"); }
-    await detectGame(path, true);
+    // Refresh the card only while this is still the selected game; a click on
+    // another game made during the restore must not be undone by us.
+    if (selectionAtStart === gameSelectionSeq) await detectGame(path, true);
     loadLibrary(true);
   });
 }
@@ -2833,6 +2995,7 @@ function restoreGame(path, fromResult = false) {
 function deleteTranslation(path, fromResult = false) {
   if (!path) return;
   confirmBox("Удалить перевод полностью?", "Оригинальные файлы игры будут восстановлены, а сохранённый проект, кэш и все данные перевода — безвозвратно удалены. Игра вернётся к исходному состоянию.", async () => {
+    const selectionAtStart = gameSelectionSeq;
     toast("Удаление перевода и сброс игры…");
     const r = await api().delete_translation(path);
     if (r && r.ok) {
@@ -2841,7 +3004,7 @@ function deleteTranslation(path, fromResult = false) {
       toast((r && r.error) || "Ошибка при удалении перевода", true);
     }
     if (fromResult) { S.running = false; showPage("main"); }
-    await detectGame(path, true);
+    if (selectionAtStart === gameSelectionSeq) await detectGame(path, true);
     loadLibrary(true);
   });
 }
@@ -2849,16 +3012,20 @@ function deleteTranslation(path, fromResult = false) {
 function retranslateGame(path) {
   if (!path) return;
   confirmBox("Перевести с нуля?", "Весь старый перевод и сохранённый кэш проекта будут полностью удалены. Игра будет переведена заново с чистого листа выбранным способом перевода.", async () => {
+    const selectionAtStart = gameSelectionSeq;
     toast("Очистка старого перевода…");
     const delRes = await api().delete_translation(path);
     if (!delRes || !delRes.ok) {
       return toast((delRes && delRes.error) || "Не удалось очистить старый перевод", true);
     }
-    await detectGame(path, true);
+    // A newer explicit game selection made while cleanup ran must not be undone.
+    if (selectionAtStart !== gameSelectionSeq) return;
+    const detected = await detectGame(path, true);
+    if (!detected || !S.game || !samePath(S.game.path, path)) return;
     showPage("main");
     S.reuseNext = false;
     S.forceFreshNext = true;
-    start();
+    start(null, path);
   });
 }
 
@@ -2963,7 +3130,7 @@ function onGameStatus(g) {
   const sg = S.game;
   if (sg && samePath(sg.path, g.path) && !S.running && (!!sg.russified !== !!g.russified ||
       (g.russified && (sg.intact !== false) !== (g.intact !== false)) || !!sg.from_package !== !!g.from_package)) {
-    detectGame(sg.path, true);
+    detectGame(sg.path, true, { background: true });
   }
 }
 
@@ -3186,7 +3353,7 @@ function renderGames() {
     updateHeroDeck(spotlight);
   }
   $$("#gamesGrid .gcard").forEach((el) => {
-    el.addEventListener("click", () => {
+    const selectCard = () => {
       const g = S.lib.games.find((x) => x.path === el.dataset.path);
       if (g) {
         S.lib.current = g;
@@ -3197,6 +3364,12 @@ function renderGames() {
         detectGame(g.path, true);
         api().library_status(g.path);
       }
+    };
+    el.addEventListener("click", selectCard);
+    el.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      selectCard();
     });
     const img = el.querySelector("img");
     if (img) img.addEventListener("error", () => coverFallback(img, el.dataset.appid, el.dataset.title), { once: true });
@@ -3276,7 +3449,7 @@ function cardHtml(g) {
   const cover = g.cover ? `<img src="${esc(g.cover)}" alt="" loading="lazy">` : placeholder(g);
   const src = (g.sources || [g.source]).map((x) => ({ steam: "Steam", gog: "GOG", epic: "Epic", ubisoft: "Ubisoft", itch: "itch.io", xbox: "Game Pass", registry: "", folder: "", manual: "вручную", russified: "" }[x] ?? x)).filter(Boolean);
   const eng = g.engine || "unknown";
-  return `<div class="gcard engine-${esc(eng)}" data-path="${esc(g.path)}" data-appid="${esc(g.appid || "")}" data-title="${esc(g.title)}" title="${esc(g.path)}">
+  return `<div class="gcard engine-${esc(eng)}" role="button" tabindex="0" aria-label="Выбрать игру ${esc(g.title)}" data-path="${esc(g.path)}" data-appid="${esc(g.appid || "")}" data-title="${esc(g.title)}" title="${esc(g.path)}">
     <div class="gcover" style="--h:${hue(g.title)}">${cover}${statusBadge(g)}</div>
     <div class="gbody">
       <div class="gtitle" title="${esc(g.title)}">${esc(g.title)}</div>
@@ -3419,7 +3592,8 @@ async function gameAction(act, g) {
   
   } else if (act === "russify" || act === "reapply") {
     close();
-    await detectGame(g.path);
+    const detected = await detectGame(g.path);
+    if (!detected || !S.game || !samePath(S.game.path, g.path)) return;
     showPage("main");
     if (act === "reapply") { S.reuseNext = true; toast("Нажмите «Русифицировать» — готовые строки возьмутся из памяти"); }
   } else if (act === "play") {
@@ -3427,8 +3601,9 @@ async function gameAction(act, g) {
     if (!r.ok) toast(r.error, true); else toast("Запускаю «" + g.title + "»…");
   } else if (act === "export") {
     close();
-    await detectGame(g.path, true);
-    openExport();
+    const detected = await detectGame(g.path, true);
+    if (!detected || !S.game || !samePath(S.game.path, g.path)) return;
+    openExport(g.path);
   } else if (act === "restore") {
     close();
     restoreGame(g.path);
@@ -3501,18 +3676,56 @@ async function renderLibFolders() {
 /* ---------------- живой перевод ---------------- */
 
 function startLivePolling() {
-  refreshLive();
-  clearInterval(S.liveTimer);
-  S.liveTimer = setInterval(refreshLive, 1500);
+  stopLivePolling();
+  const token = S.livePollToken;
+  // Await-driven polling: the next tick is scheduled only after the previous
+  // overlay_status() settles, so slow calls can never overlap.
+  const tick = async () => {
+    if (token !== S.livePollToken) return;
+    await refreshLive();
+    if (token !== S.livePollToken) return;       // page changed while awaiting
+    S.liveTimer = setTimeout(tick, 1500);
+  };
+  tick();
 }
 
 function stopLivePolling() {
+  S.livePollToken++;
+  clearTimeout(S.liveTimer);
   clearInterval(S.liveTimer);
   S.liveTimer = null;
 }
 
 async function refreshLive() {
+  if (S.liveRefreshing) return;
+  S.liveRefreshing = true;
+  try {
+    await refreshLiveNow();
+  } catch (err) {
+    console.warn("Kotodama Live:", err);
+    if ($("#page-live").classList.contains("active")) {
+      const sub = $("#liveSub");
+      if (sub) sub.textContent = "Не удалось обновить состояние живого перевода. Повторяю…";
+    }
+  } finally {
+    S.liveRefreshing = false;
+  }
+}
+
+async function refreshLiveNow() {
   const st = await api().overlay_status();
+  if (!st) return;
+  // A slider being dragged has already been applied locally. Keep that pending
+  // value until the backend echoes it, otherwise a poll started before the
+  // debounce fires would snap the slider back to the old value.
+  if (st.settings && S.liveSliderPending) {
+    Object.keys(S.liveSliderPending).forEach((key) => {
+      const pending = S.liveSliderPending[key];
+      if (!pending) return;
+      if (st.settings[key] === pending.value) delete S.liveSliderPending[key];
+      else st.settings[key] = pending.value;
+    });
+  }
   S.liveSt = st;
   $("#navLiveDot").classList.toggle("hidden", !st.running);
   if (!$("#page-live").classList.contains("active")) return;
@@ -3587,6 +3800,10 @@ async function refreshLive() {
   if (on && st.translator && st.translator.error) {
     $("#liveSub").textContent = "Переводчик: " + st.translator.error;
   }
+  if (on && st.last_error) {
+    $("#liveTitle").textContent = "Ошибка живого перевода";
+    $("#liveSub").textContent = st.last_error;
+  }
   renderLiveSettings();
   const feed = (st.recent || []);
   $("#liveFeed").innerHTML = feed.length ? feed.map((r) => `<div class="feed-item"><div class="src">${esc(r.src)}</div>${esc(r.tr)}</div>`).join("")
@@ -3617,10 +3834,19 @@ function renderLiveSettings() {
     local: "Качественнее машинного и офлайн, но медленнее: на слабом ПК новая фраза переводится секунды. Перевод всё равно появляется один раз и не подменяется.",
   }[mode] || "") + measured;
   const scale = cfg.live_font_scale || 1, op = cfg.live_opacity || 0.86;
-  $("#liveScale").value = Math.round(scale * 100);
-  $("#liveOpacity").value = Math.round(op * 100);
-  $("#liveScaleVal").textContent = Math.round(scale * 100) + "%";
-  $("#liveOpacityVal").textContent = Math.round(op * 100) + "%";
+  const scalePct = Math.round(scale * 100), opPct = Math.round(op * 100);
+  const setRangeValue = (selector, value, key) => {
+    const el = $(selector);
+    if (!el) return;
+    // Don't fight the focused/dragged slider or an in-flight local change.
+    if (document.activeElement === el) return;
+    if (S.liveSliderPending && S.liveSliderPending[key]) return;
+    if (el.value !== String(value)) el.value = value;
+  };
+  setRangeValue("#liveScale", scalePct, "live_font_scale");
+  setRangeValue("#liveOpacity", opPct, "live_opacity");
+  $("#liveScaleVal").textContent = scalePct + "%";
+  $("#liveOpacityVal").textContent = opPct + "%";
   $("#livePlate").style.fontSize = (15 * scale).toFixed(1) + "px";
   $("#livePlate").style.background = `rgba(14,16,24,${op})`;
   $("#liveAutostart").checked = !!st.autostart;
@@ -3635,18 +3861,37 @@ function renderLiveSettings() {
     if (el && document.activeElement !== el && !S.liveHotkeysDirty) el.value = cfg[key] || fallback;
   }
   if ($("#liveGameToggleHint")) $("#liveGameToggleHint").textContent = cfg.live_hotkey_toggle || "Alt+T";
-  const list = (items, key) => items.length ? items.map((p) => `<div class="folder-item"><span class="mono small">${esc(p)}</span>
-    <button class="icon-btn sm" data-rm-live="${key}" data-path="${esc(p)}" title="Убрать">${icon("x")}</button></div>`).join("")
-    : '<span class="muted small">Пусто.</span>';
-  $("#liveAlways").innerHTML = list(cfg.live_always || [], "live_always");
-  $("#liveNever").innerHTML = list(cfg.live_never || [], "live_never");
-  $$("[data-rm-live]").forEach((b) => b.addEventListener("click", async () => {
-    const key = b.dataset.rmLive;
-    const next = (cfg[key] || []).filter((p) => p !== b.dataset.path);
-    await api().overlay_settings({ [key]: next });
-    cfg[key] = next;
-    renderLiveSettings();
-  }));
+  // Rebuild a path list only when its data actually changed. Polling every
+  // 1.5 s must not replace the buttons under the user's focus or re-bind them.
+  const renderPathList = (selector, items, key) => {
+    const box = $(selector);
+    if (!box) return;
+    const listItems = Array.isArray(items) ? items : [];
+    const signature = JSON.stringify(listItems);
+    if (box.dataset.liveListSignature === signature) return;
+    box.dataset.liveListSignature = signature;
+    box.innerHTML = listItems.length ? listItems.map((p) => `<div class="folder-item"><span class="mono small">${esc(p)}</span>
+      <button class="icon-btn sm" data-rm-live="${key}" data-path="${esc(p)}" title="Убрать">${icon("x")}</button></div>`).join("")
+      : '<span class="muted small">Пусто.</span>';
+    box.querySelectorAll("[data-rm-live]").forEach((b) => b.addEventListener("click", async () => {
+      const liveCfg = S.liveSt && S.liveSt.settings;
+      if (!liveCfg) return;
+      const listKey = b.dataset.rmLive;
+      const next = (liveCfg[listKey] || []).filter((p) => p !== b.dataset.path);
+      try {
+        const r = await api().overlay_settings({ [listKey]: next });
+        if (r && r.ok === false) throw new Error((r && r.error) || "Не удалось сохранить список");
+        // Use the freshest status object: a poll may have replaced it while we waited.
+        const latestCfg = S.liveSt && S.liveSt.settings;
+        if (latestCfg) latestCfg[listKey] = next;
+        renderLiveSettings();
+      } catch (err) {
+        toast("Не удалось сохранить список: " + (err && err.message ? err.message : err), true);
+      }
+    }));
+  };
+  renderPathList("#liveAlways", cfg.live_always || [], "live_always");
+  renderPathList("#liveNever", cfg.live_never || [], "live_never");
 }
 
 function applyLiveHotkeyValues(values) {
@@ -3693,17 +3938,21 @@ async function saveLiveHotkeys(values = null) {
 /* ---------------- установка архива ---------------- */
 
 async function openImport(path) {
-  const r = await api().import_open(path || "");
-  if (!r.ok) { if (r.error) toast(r.error, true); return; }
-  S.imp = { path: r.path, game: r.game };
-  $("#imInfo").innerHTML = `<b>${esc(r.title)}</b> · ${esc(r.engine)}` + (r.total ? ` · переведено ${esc(r.translated)} из ${esc(r.total)} строк` : "") +
-    (r.translator ? ` · ${esc(r.translator)}` : "") + (r.created ? `<br><span class="small">создан ${esc(r.created)}</span>` : "");
-  $("#imGame").textContent = r.game || "Игра не найдена — укажите папку";
-  setImportCheck(!!r.game, r.exact, r.game ? r.check : "Нажмите «Изменить…» и выберите папку игры (где её .exe).");
-  $("#imProgress").classList.add("hidden");
-  $("#imMsgs").innerHTML = "";
-  $("#imGo").classList.remove("hidden");
-  $("#importModal").classList.remove("hidden");
+  try {
+    const r = await api().import_open(path || "");
+    if (!r || !r.ok) { if (r && r.error) toast(r.error, true); return; }
+    S.imp = { path: r.path, game: r.game };
+    $("#imInfo").innerHTML = `<b>${esc(r.title)}</b> · ${esc(r.engine)}` + (r.total ? ` · переведено ${esc(r.translated)} из ${esc(r.total)} строк` : "") +
+      (r.translator ? ` · ${esc(r.translator)}` : "") + (r.created ? `<br><span class="small">создан ${esc(r.created)}</span>` : "");
+    $("#imGame").textContent = r.game || "Игра не найдена — укажите папку";
+    setImportCheck(!!r.game, r.exact, r.game ? r.check : "Нажмите «Изменить…» и выберите папку игры (где её .exe).");
+    $("#imProgress").classList.add("hidden");
+    $("#imMsgs").innerHTML = "";
+    $("#imGo").classList.remove("hidden");
+    $("#importModal").classList.remove("hidden");
+  } catch (err) {
+    toast("Не удалось открыть архив перевода: " + (err && err.message ? err.message : err), true);
+  }
 }
 
 function setImportCheck(ok, exact, text) {
@@ -3747,29 +3996,43 @@ async function onImportDone(ev) {
     .concat((ev.notes || []).map((m) => `<div class="msg w">${icon("alert")}<span>${esc(m)}</span></div>`)).join("");
   toast("Перевод Kotodama установлен");
   // игра с установленным архивом становится выбранной и на главной — там сразу есть «Откатить»
-  if (!S.game || !samePath(S.game.path, ev.game) || !S.game.russified) detectGame(ev.game, true);
+  if (!S.game || !samePath(S.game.path, ev.game) || !S.game.russified) {
+    detectGame(ev.game, true, { background: true });
+  }
 }
 
 /* ---------------- архив-русификатор ---------------- */
 
-async function openExport() {
-  const g = S.game || (S.lib && S.lib.current);
-  if (!g) return toast("Сначала выберите игру!", true);
-  const d = await api().export_defaults();
-  $("#exportGame").textContent = "«" + g.name + "»";
-  if (d && d.dir) $("#exportDir").textContent = d.dir;
-  if ($("#exportCredit")) $("#exportCredit").checked = (d && d.credit != null) ? d.credit : true;
-  $("#exportProgress").classList.add("hidden");
-  $("#exportDone").classList.add("hidden");
-  $("#exportMsgs").innerHTML = "";
-  $("#exportGo").disabled = false;
-  $("#exportGo").classList.remove("hidden");
-  $("#exportModal").classList.remove("hidden");
+async function openExport(expectedPath = null) {
+  try {
+    const g = S.game || (S.lib && S.lib.current);
+    if (!g) return toast("Сначала выберите игру!", true);
+    if (expectedPath && !samePath(g.path, expectedPath)) return;
+    const d = await api().export_defaults();
+    const current = S.game || (S.lib && S.lib.current);
+    if (!current || !samePath(current.path, g.path)) return;
+    S.exportTargetPath = g.path;
+    $("#exportGame").textContent = "«" + g.name + "»";
+    if (d && d.dir) $("#exportDir").textContent = d.dir;
+    if ($("#exportCredit")) $("#exportCredit").checked = (d && d.credit != null) ? d.credit : true;
+    $("#exportProgress").classList.add("hidden");
+    $("#exportDone").classList.add("hidden");
+    $("#exportMsgs").innerHTML = "";
+    $("#exportGo").disabled = false;
+    $("#exportGo").classList.remove("hidden");
+    $("#exportModal").classList.remove("hidden");
+  } catch (err) {
+    toast("Не удалось открыть окно экспорта: " + (err && err.message ? err.message : err), true);
+  }
 }
 
 async function runExport() {
   const g = S.game || (S.lib && S.lib.current);
   if (!g) return toast("Игра не выбрана", true);
+  const exportPath = S.exportTargetPath || "";
+  if (!exportPath || !samePath(g.path, exportPath)) {
+    return toast("Выбранная игра изменилась — откройте окно экспорта заново.", true);
+  }
   const author = ($("#exportAuthor") && $("#exportAuthor").value.trim()) || "First_Unknown";
   const incFonts = $("#exportIncFonts") ? $("#exportIncFonts").checked : true;
   const targetDir = ($("#exportDir") && $("#exportDir").textContent.trim()) || null;
@@ -3784,7 +4047,7 @@ async function runExport() {
   box.querySelector(".dl-text").textContent = "Сборка файлов перевода Kotodama в автономный ZIP-архив…";
 
   try {
-    const r = await api().export_standalone_patch(g.path, "zip", author, incFonts, targetDir, showCredit);
+    const r = await api().export_standalone_patch(exportPath, "zip", author, incFonts, targetDir, showCredit);
     box.classList.add("hidden");
     $("#exportGo").disabled = false;
     if (!r || !r.ok) {
@@ -4040,6 +4303,10 @@ $("#covOpen").addEventListener("click", () => { if (S.cov && S.cov.file) api().o
 /* ---------------- уточнение непереведённых строк ---------------- */
 var currentUntranslatedGame = null;
 var currentUntranslatedEntries = [];
+var untranslatedLoadSeq = 0;
+var untranslatedSaveSeq = 0;
+var untranslatedSaveButtonHtml = "";
+var untranslatedSaving = false;
 
 function updateUntransStats() {
   const inputs = document.querySelectorAll("#untranslatedList .untrans-textarea");
@@ -4064,15 +4331,29 @@ function filterUntransCards(query) {
 }
 
 async function openUntranslated(gamePath) {
+  // Each open is a new generation. A response for an older game must never
+  // replace the list (or the path the Save button will write to).
+  const token = ++untranslatedLoadSeq;
+  const isCurrent = () => token === untranslatedLoadSeq;
   currentUntranslatedGame = gamePath;
   currentUntranslatedEntries = [];
   var m = document.querySelector("#untranslatedModal");
   var list = document.querySelector("#untranslatedList");
   var searchInput = document.querySelector("#untransSearch");
+  var saveButton = document.querySelector("#untranslatedSave");
   if (searchInput) searchInput.value = "";
   if (!m || !list) {
     console.error("Untranslated modal not found in DOM");
     return;
+  }
+  if (saveButton) {
+    saveButton.classList.add("hidden");
+    // A save from the previously shown list may still be running. Keep its
+    // busy state; the save handler reloads this view once it settles.
+    if (!untranslatedSaving) {
+      saveButton.disabled = false;
+      if (untranslatedSaveButtonHtml) saveButton.innerHTML = untranslatedSaveButtonHtml;
+    }
   }
   list.innerHTML = '<div class="muted small" style="padding: 32px; text-align: center;"><span class="i" data-icon="refresh"></span> Загрузка непереведённых строк...</div>';
   paintIcons();
@@ -4080,7 +4361,10 @@ async function openUntranslated(gamePath) {
 
   try {
     var r = await api().get_untranslated(gamePath);
+    if (!isCurrent()) return;
     if (!r || !r.ok) {
+      currentUntranslatedGame = null;
+      if (saveButton) saveButton.classList.add("hidden");
       list.innerHTML = '<div class="msg e" style="margin: 16px;"><span>' + esc((r && r.error) || "Не удалось загрузить строки проекта") + '</span></div>';
       return;
     }
@@ -4089,16 +4373,14 @@ async function openUntranslated(gamePath) {
     currentUntranslatedEntries = entries;
     if (!entries.length) {
       list.innerHTML = '<div class="msg ok" style="margin: 16px;"><span>Все строки переведены! Пропущенных или проблемных мест не найдено.</span></div>';
-      var saveBtn = document.querySelector("#untranslatedSave");
-      if (saveBtn) saveBtn.classList.add("hidden");
+      if (saveButton) saveButton.classList.add("hidden");
       var sub = document.querySelector("#untranslatedSub");
       if (sub) sub.textContent = "Игра: " + (r.game_name || "") + " — все строки русифицированы.";
       updateUntransStats();
       return;
     }
 
-    var saveBtn = document.querySelector("#untranslatedSave");
-    if (saveBtn) saveBtn.classList.remove("hidden");
+    if (saveButton && !untranslatedSaving) saveButton.classList.remove("hidden");
 
     var sub = document.querySelector("#untranslatedSub");
     if (sub) {
@@ -4172,6 +4454,9 @@ async function openUntranslated(gamePath) {
     });
 
   } catch (err) {
+    if (!isCurrent()) return;
+    currentUntranslatedGame = null;
+    if (saveButton) saveButton.classList.add("hidden");
     list.innerHTML = '<div class="msg e" style="margin: 16px;"><span>Ошибка: ' + esc(String(err)) + '</span></div>';
   }
 }
@@ -4211,8 +4496,15 @@ if (resBtn) {
 
 var saveBtn = document.querySelector("#untranslatedSave");
 if (saveBtn) {
+  untranslatedSaveButtonHtml = saveBtn.innerHTML;
   saveBtn.addEventListener("click", async function() {
     if (!currentUntranslatedGame) return;
+    if (untranslatedSaving) return;
+    // Bind this save to the list and the game path that are on screen now.
+    var targetPath = currentUntranslatedGame;
+    var viewToken = untranslatedLoadSeq;
+    var saveToken = ++untranslatedSaveSeq;
+    var viewIsCurrent = () => viewToken === untranslatedLoadSeq && samePath(currentUntranslatedGame || "", targetPath);
     var inputs = document.querySelectorAll("#untranslatedList .untrans-textarea");
     var updates = [];
     inputs.forEach(function(inp) {
@@ -4227,28 +4519,43 @@ if (saveBtn) {
       return;
     }
 
-    var b = document.querySelector("#untranslatedSave");
-    var origTxt = b.innerHTML;
+    var b = saveBtn;
+    var origTxt = untranslatedSaveButtonHtml || b.innerHTML;
+    untranslatedSaving = true;
     b.disabled = true;
     b.innerHTML = '<span class="i">' + svg("refresh") + '</span> Сохраняю и применяю к игре...';
 
     try {
-      var r = await api().save_manual_translations(currentUntranslatedGame, updates);
+      var r = await api().save_manual_translations(targetPath, updates);
+      if (saveToken !== untranslatedSaveSeq || !viewIsCurrent()) return;
       if (r && r.ok) {
         const appliedCnt = r.applied ?? r.entries_applied ?? 0;
         toast("Успешно сохранено и применено к игре строк: " + appliedCnt);
         document.querySelector("#untranslatedModal").classList.add("hidden");
-        if (S.game && samePath(S.game.path, currentUntranslatedGame)) {
-          detectGame(currentUntranslatedGame, true);
+        if (S.game && samePath(S.game.path, targetPath)) {
+          detectGame(targetPath, true);
         }
       } else {
         toast((r && r.error) || "Ошибка сохранения", true);
       }
     } catch (err) {
+      if (saveToken !== untranslatedSaveSeq || !viewIsCurrent()) return;
       toast("Ошибка: " + String(err), true);
     } finally {
-      b.disabled = false;
-      b.innerHTML = origTxt;
+      untranslatedSaving = false;
+      // Only the still-displayed list may release its own busy button.
+      if (saveToken === untranslatedSaveSeq && viewIsCurrent()) {
+        b.disabled = false;
+        b.innerHTML = origTxt;
+      } else {
+        // The modal was reopened for another view while this write was in
+        // flight. Reload the currently visible view from server truth now that
+        // the write has settled, instead of showing data read before it.
+        const modal = document.querySelector("#untranslatedModal");
+        if (modal && !modal.classList.contains("hidden") && currentUntranslatedGame) {
+          openUntranslated(currentUntranslatedGame);
+        }
+      }
     }
   });
 }
@@ -4259,6 +4566,10 @@ if (saveBtn) {
 
 var currentCharactersGame = null;
 var currentCharactersData = null;
+var charactersLoadSeq = 0;
+var charactersSaveSeq = 0;
+var charactersSaveButtonHtml = "";
+var charactersSaving = false;
 
 const GENDER_PAIRS = [
   // глаголы прошедшего времени: [мужской, женский]
@@ -4296,13 +4607,24 @@ function convertGenderText(text, toGender) {
 }
 
 async function openCharacters(gamePath) {
+  const token = ++charactersLoadSeq;
+  const isCurrent = () => token === charactersLoadSeq;
   currentCharactersGame = gamePath;
+  currentCharactersData = null;
   var m = document.querySelector("#charactersModal");
   var namesList = document.querySelector("#charactersNamesList");
   var diagList = document.querySelector("#charactersDialoguesList");
   var searchInput = document.querySelector("#charSearch");
+  var saveButton = document.querySelector("#charactersSave");
   if (searchInput) searchInput.value = "";
   if (!m || !namesList || !diagList) return;
+  if (saveButton) {
+    saveButton.classList.add("hidden");
+    if (!charactersSaving) {
+      saveButton.disabled = false;
+      if (charactersSaveButtonHtml) saveButton.innerHTML = charactersSaveButtonHtml;
+    }
+  }
 
   namesList.innerHTML = '<div class="muted small" style="padding: 32px; text-align: center;"><span class="i">' + svg("refresh") + '</span> Загрузка имён и персонажей...</div>';
   diagList.innerHTML = "";
@@ -4310,7 +4632,10 @@ async function openCharacters(gamePath) {
 
   try {
     var r = await api().get_characters_and_glossary(gamePath);
+    if (!isCurrent()) return;
     if (!r || !r.ok) {
+      currentCharactersGame = null;
+      if (saveButton) saveButton.classList.add("hidden");
       namesList.innerHTML = '<div class="msg e" style="margin: 16px;"><span>' + esc((r && r.error) || "Не удалось загрузить данные игры") + '</span></div>';
       return;
     }
@@ -4327,7 +4652,11 @@ async function openCharacters(gamePath) {
 
     renderCharactersTab(chars, terms);
     renderDialoguesTab(dialogues);
+    if (saveButton && !charactersSaving) saveButton.classList.remove("hidden");
   } catch (err) {
+    if (!isCurrent()) return;
+    currentCharactersGame = null;
+    if (saveButton) saveButton.classList.add("hidden");
     namesList.innerHTML = '<div class="msg e" style="margin: 16px;"><span>Ошибка: ' + esc(String(err)) + '</span></div>';
   }
 }
@@ -4567,8 +4896,17 @@ if (charAutoGenderMasc) {
 // Save characters and glossary
 var charactersSave = document.querySelector("#charactersSave");
 if (charactersSave) {
+  charactersSaveButtonHtml = charactersSave.innerHTML;
   charactersSave.addEventListener("click", async () => {
     if (!currentCharactersGame || !currentCharactersData) return;
+    if (charactersSaving) return;
+    // Bind this save to the data and path currently displayed; a late response
+    // from a previous game must not close/refresh the newly opened one.
+    var targetPath = currentCharactersGame;
+    var targetData = currentCharactersData;
+    var viewToken = charactersLoadSeq;
+    var saveToken = ++charactersSaveSeq;
+    var viewIsCurrent = () => viewToken === charactersLoadSeq && samePath(currentCharactersGame || "", targetPath);
 
     // Collect characters safely without fragile CSS selectors
     const charInputs = {};
@@ -4583,7 +4921,7 @@ if (charactersSave) {
       if (s) termInputs[s] = inp.value.trim();
     });
 
-    var chars = (currentCharactersData.characters || []).map(c => {
+    var chars = (targetData.characters || []).map(c => {
       const srcName = typeof c === "string" ? c : (c.source || "");
       const tr = charInputs[srcName] !== undefined ? charInputs[srcName] : (typeof c === "string" ? "" : (c.translation || ""));
       const gender = typeof c === "string" ? "neutral" : (c.gender || "neutral");
@@ -4595,7 +4933,7 @@ if (charactersSave) {
       };
     });
 
-    var terms = (currentCharactersData.terms || []).map(t => {
+    var terms = (targetData.terms || []).map(t => {
       const srcName = typeof t === "string" ? t : (t.source || "");
       const tr = termInputs[srcName] !== undefined ? termInputs[srcName] : (typeof t === "string" ? "" : (t.translation || t.target || ""));
       return {
@@ -4613,27 +4951,40 @@ if (charactersSave) {
       });
     });
 
-    var b = document.querySelector("#charactersSave");
-    var origTxt = b.innerHTML;
+    var b = charactersSave;
+    var origTxt = charactersSaveButtonHtml || b.innerHTML;
+    charactersSaving = true;
     b.disabled = true;
     b.innerHTML = '<span class="i">' + svg("refresh") + '</span> Сохраняю и применяю к игре...';
 
     try {
-      var r = await api().save_characters_and_glossary(currentCharactersGame, chars, terms, diags);
+      var r = await api().save_characters_and_glossary(targetPath, chars, terms, diags);
+      if (saveToken !== charactersSaveSeq || !viewIsCurrent()) return;
       if (r && r.ok) {
         toast("Имена, пол и реплики сохранены и встроены в игру!");
         document.querySelector("#charactersModal").classList.add("hidden");
-        if (S.game && samePath(S.game.path, currentCharactersGame)) {
-          detectGame(currentCharactersGame, true);
+        if (S.game && samePath(S.game.path, targetPath)) {
+          detectGame(targetPath, true);
         }
       } else {
         toast((r && r.error) || "Ошибка сохранения", true);
       }
     } catch (err) {
+      if (saveToken !== charactersSaveSeq || !viewIsCurrent()) return;
       toast("Ошибка: " + String(err), true);
     } finally {
-      b.disabled = false;
-      b.innerHTML = origTxt;
+      charactersSaving = false;
+      if (saveToken === charactersSaveSeq && viewIsCurrent()) {
+        b.disabled = false;
+        b.innerHTML = origTxt;
+      } else {
+        // A different view is on screen now: refresh it after the older write
+        // settles so it does not keep pre-save data.
+        const modal = document.querySelector("#charactersModal");
+        if (modal && !modal.classList.contains("hidden") && currentCharactersGame) {
+          openCharacters(currentCharactersGame);
+        }
+      }
     }
   });
 }
@@ -5067,8 +5418,44 @@ S.editor = {
   page: 0,
   pageSize: 150,
   gameDir: null,
-  pendingSelectIdx: null
+  pendingSelectIdx: null,
+  saving: false
 };
+let editorLoadSeq = 0;
+
+// Ask what to do with the edited row before switching rows, reloading or
+// switching games. "alt" = discard, "main" = save, null = cancel such a move.
+async function resolveEditorUnsavedChanges() {
+  if (!S.editor.dirty) return true;
+  const choice = await choiceBox(
+    "Несохранённые изменения",
+    "В текущей строке есть несохранённые изменения. Сохранить их перед загрузкой другой игры или обновлением списка?",
+    "Не сохранять",
+    "Сохранить"
+  );
+  if (choice === null) return false;
+  if (choice === "main") {
+    const saved = await saveActiveEditorString(false);
+    // Save may have succeeded for the old value while the user kept typing.
+    // Then the current row is still dirty and must not be replaced/left.
+    if (saved && S.editor.dirty) {
+      toast("Текст изменился во время сохранения — строка оставлена открытой. Сохраните её ещё раз.", true);
+    }
+    return saved && !S.editor.dirty;
+  }
+  // Discard: the caller will replace the editor data next.
+  S.editor.dirty = false;
+  updateEditorDirtyUi();
+  return true;
+}
+
+function syncEditorGameSelectToEditor() {
+  const gameSelect = $("#editorGameSelect");
+  if (!gameSelect || !S.editor.gameDir) return;
+  if (samePath(gameSelect.value, S.editor.gameDir)) return;
+  const current = Array.from(gameSelect.options).find((o) => samePath(o.value, S.editor.gameDir));
+  if (current) gameSelect.value = current.value;
+}
 
 function updateEditorCounts() {
   const list = Array.isArray(S.editor.strings) ? S.editor.strings : [];
@@ -5106,6 +5493,7 @@ function clearEditorInspector() {
 }
 
 async function loadStringEditor(targetGamePath = null) {
+  const loadToken = ++editorLoadSeq;
   const titleEl = $("#editorGameTitle");
   const engineEl = $("#editorEngineBadge");
   const statsEl = $("#editorStatsBadge");
@@ -5122,11 +5510,39 @@ async function loadStringEditor(targetGamePath = null) {
     path = S.init.settings.game_dir;
   }
 
+  // A reload/switch must never silently replace an edited row. Resolve the
+  // prompt before touching editor state; Cancel returns here with everything intact.
+  if (S.editor.dirty) {
+    const canLeave = await resolveEditorUnsavedChanges();
+    if (loadToken !== editorLoadSeq) return;
+    if (!canLeave) {
+      // Cancel: the dropdown must still show the game the editor is showing.
+      syncEditorGameSelectToEditor();
+      return;
+    }
+    if (S.editor.dirty) {
+      // Belt-and-braces: a save that raced with newer typing is not a safe exit.
+      syncEditorGameSelectToEditor();
+      toast("Загрузка отменена: в редакторе есть несохранённые изменения.", true);
+      return;
+    }
+  }
+  const prevTitle = titleEl ? titleEl.textContent : "";
+  const prevStats = statsEl ? statsEl.textContent : "";
   if (statsEl) statsEl.textContent = "Загрузка строк...";
   if (titleEl) titleEl.textContent = "Поиск проекта...";
 
   try {
     const res = await api().get_project_strings(path || "");
+    if (loadToken !== editorLoadSeq) return;
+    if (S.editor.dirty) {
+      // The user started editing while the request was in flight — keep their work.
+      if (titleEl) titleEl.textContent = prevTitle;
+      if (statsEl) statsEl.textContent = prevStats;
+      syncEditorGameSelectToEditor();
+      toast("Загрузка отменена: в редакторе есть несохранённые изменения.", true);
+      return;
+    }
     if (!res || !res.ok) {
       S.editor.gameDir = null;
       S.editor.strings = [];
@@ -5262,7 +5678,9 @@ async function loadStringEditor(targetGamePath = null) {
     }
 
   } catch (err) {
-    if (statsEl) statsEl.textContent = "0 строк";
+    if (loadToken !== editorLoadSeq) return;
+    if (titleEl) titleEl.textContent = prevTitle;
+    if (statsEl) statsEl.textContent = prevStats;
     toast("Ошибка загрузки строк: " + err, true);
   }
 }
@@ -5371,10 +5789,27 @@ function syncEditorSelectionToVisiblePage() {
   }
 }
 
-function selectEditorRow(origIdx) {
+async function selectEditorRow(origIdx) {
   if (origIdx < 0 || origIdx >= S.editor.strings.length) return;
+  // Re-clicking the active row must not reset the textarea to the saved value.
+  if (origIdx === S.editor.activeIndex && S.editor.dirty) return;
   if (S.editor.dirty && origIdx !== S.editor.activeIndex) {
-    if (!window.confirm("В текущей строке есть несохранённые изменения. Перейти к другой строке без сохранения?")) return;
+    const fromIdx = S.editor.activeIndex;
+    const fromItem = S.editor.strings[fromIdx];
+    const fromDir = S.editor.gameDir;
+    const fromLoadToken = editorLoadSeq;
+    const canLeave = await resolveEditorUnsavedChanges();
+    if (!canLeave) return;
+    // The prompt/save may have outlived the editor state that produced it:
+    // a reload may have replaced the list, another row may have been selected,
+    // or the user may have typed a newer revision after the modal closed.
+    if (fromLoadToken !== editorLoadSeq || S.editor.gameDir !== fromDir
+      || S.editor.activeIndex !== fromIdx || S.editor.strings[fromIdx] !== fromItem) return;
+    if (origIdx < 0 || origIdx >= S.editor.strings.length) return;
+    if (S.editor.dirty) {
+      toast("Текст изменился во время сохранения — строка остаётся открытой. Сохраните её ещё раз.", true);
+      return;
+    }
   }
   S.editor.activeIndex = origIdx;
   S.editor.dirty = false;
@@ -5644,12 +6079,12 @@ function checkEditorTags() {
 
 function updateEditorDirtyUi() {
   const badge = $("#editorDirtyBadge");
-  if (!badge) return;
-  badge.classList.toggle("hidden", !S.editor.dirty);
+  if (badge) badge.classList.toggle("hidden", !S.editor.dirty);
   const saveBtn = $("#editorSaveBtn");
   if (saveBtn) {
-    saveBtn.disabled = !S.editor.dirty;
-    saveBtn.title = S.editor.dirty ? "Сохранить изменённую строку и применить к игре" : "Нет несохранённых изменений";
+    saveBtn.disabled = !S.editor.dirty || !!S.editor.saving;
+    saveBtn.title = S.editor.saving ? "Сохранение…"
+      : S.editor.dirty ? "Сохранить изменённую строку и применить к игре" : "Нет несохранённых изменений";
   }
 }
 
@@ -5663,23 +6098,30 @@ async function saveActiveEditorString(showNotification = true) {
   const origIdx = S.editor.activeIndex;
   if (origIdx === -1 || !S.editor.strings[origIdx]) return;
   if (!S.editor.dirty) return true;
+  if (S.editor.saving) return false;
 
   const item = S.editor.strings[origIdx];
   const area = $("#edTextarea");
-  const newVal = area ? area.value.trim() : "";
-
-  item.translation = newVal;
-  item.status = newVal ? "manual" : "empty";
-  item.status_label = newVal ? "Ручной" : "Не переведено";
-
+  const newVal = area ? (area.value || "").trim() : "";
   const targetPath = S.editor.gameDir || (g && g.path) || (S.init && S.init.settings && S.init.settings.game_dir) || "";
+  // After the await, this must still be the same game and the same row object
+  // before we may commit UI state (and possibly clear the dirty flag).
+  const sameEditorRow = () => (targetPath ? samePath(S.editor.gameDir || "", targetPath) : !S.editor.gameDir)
+    && S.editor.strings[origIdx] === item;
+  S.editor.saving = true;
+  updateEditorDirtyUi();
   try {
     const res = await api().save_project_string(targetPath, item.raw_id, newVal);
     if (res && res.ok) {
-      if (showNotification) toast(`Строка ${item.id} сохранена и применена!`);
-      S.editor.dirty = false;
-      updateEditorDirtyUi();
-      updateEditorCounts();
+      // A save of a row from a previous game is already persisted, but must not
+      // touch the editor that is on screen now. Leave its dirty flag alone.
+      if (!sameEditorRow()) return true;
+
+      // Commit only after the backend confirmed the write; before that the row
+      // still shows the saved translation while the textarea keeps the edit.
+      item.translation = newVal;
+      item.status = newVal ? "manual" : "empty";
+      item.status_label = newVal ? "Ручной" : "Не переведено";
       // Re-render row in table
       const row = $(`#editorTableBody .editor-string-row[data-idx="${origIdx}"]`);
       if (row) {
@@ -5691,20 +6133,40 @@ async function saveActiveEditorString(showNotification = true) {
           badgeCol.textContent = item.status_label;
         }
       }
+      // Clear dirty only if the user did not type anything else during the
+      // await: same active row and the textarea still holds the exact saved value.
+      const stillActive = S.editor.activeIndex === origIdx && S.editor.strings[origIdx] === item;
+      const currentText = area && area.isConnected ? (area.value || "").trim() : null;
+      if (stillActive && currentText === newVal) {
+        S.editor.dirty = false;
+      }
+      updateEditorCounts();
+      updateEditorDirtyUi();
+      if (showNotification) toast(`Строка ${item.id} сохранена и применена!`);
       return true;
     } else {
       toast((res && res.error) || "Ошибка сохранения строки", true);
       return false;
     }
   } catch (err) {
-    toast("Ошибка сохранения: " + err, true);
+    toast("Ошибка сохранения: " + (err && err.message ? err.message : err), true);
     return false;
+  } finally {
+    S.editor.saving = false;
+    updateEditorDirtyUi();
   }
 }
 
 async function applyAndNextEditorString() {
+  const beforeIdx = S.editor.activeIndex;
+  const beforeDir = S.editor.gameDir;
+  const beforeItem = S.editor.strings[beforeIdx];
   const saved = await saveActiveEditorString(false);
   if (saved === false) return;
+  // The save may have finished after a reload/switch; don't continue navigating
+  // inside a different game or row.
+  if (S.editor.activeIndex !== beforeIdx || S.editor.gameDir !== beforeDir
+    || S.editor.strings[beforeIdx] !== beforeItem) return;
   const curIdx = S.editor.activeIndex;
   const filtered = Array.isArray(S.editor.filtered) ? S.editor.filtered : [];
   const fPos = filtered.findIndex(x => x.idx === curIdx);
@@ -6060,7 +6522,8 @@ document.addEventListener("DOMContentLoaded", () => {
             if (res && res.ok) {
               toast(res.message, "ok");
               const r = await api().detect(path);
-              if (r && r.ok) {
+              // Another game may have been selected while URM was toggled/detected.
+              if (r && r.ok && S.game && samePath(S.game.path, path)) {
                 if (r.progress && r.progress.total && !r.russified) {}
                 $("#gameChips").innerHTML = "";
                 const chips = [`<span class="chip accent">${icon("gamepad")}${esc(r.engine)}</span>`];
@@ -6481,10 +6944,12 @@ document.addEventListener("DOMContentLoaded", () => {
           `${res.message || ""}\n\nЗапустить AI-доперевод этих ${pendingIds.length} строк и сразу обновить перевод в игре?`,
           async () => {
             if (!S.game || !samePath(S.game.path, targetGamePath)) {
-              await detectGame(targetGamePath, true);
+              const detected = await detectGame(targetGamePath, true);
+              if (!detected || !S.game || !samePath(S.game.path, targetGamePath)) return;
             }
+            if (!S.game || !samePath(S.game.path, targetGamePath)) return;
             showPage("main");
-            await start({ target_ids: pendingIds, reuse: true });
+            await start({ target_ids: pendingIds, reuse: true }, targetGamePath);
           }
         );
       } catch (err) {
@@ -6504,10 +6969,13 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       if (!S.game || !samePath(S.game.path, targetGamePath)) {
-        await detectGame(targetGamePath, true);
+        const detected = await detectGame(targetGamePath, true);
+        if (!detected || !S.game || !samePath(S.game.path, targetGamePath)) return;
       }
+      // Final synchronous recheck: start() must not run for a different selection.
+      if (!S.game || !samePath(S.game.path, targetGamePath)) return;
       showPage("main");
-      await start({ target_ids: targetIds, reuse: true });
+      await start({ target_ids: targetIds, reuse: true }, targetGamePath);
     });
   }
 

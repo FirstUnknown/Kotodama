@@ -1,6 +1,7 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -143,6 +144,9 @@ fn key_label(key: u32) -> String {
 pub type RegionCallback = Arc<dyn Fn(Option<[f64; 4]>) + Send + Sync>;
 
 struct RegionPickState {
+    generation: u64,
+    /// Published after `CreateWindowExW`; only valid for this generation.
+    hwnd: isize,
     dragging: bool,
     start: (i32, i32),
     current: (i32, i32),
@@ -150,8 +154,13 @@ struct RegionPickState {
 }
 
 static REGION_PICK: Mutex<Option<RegionPickState>> = Mutex::new(None);
-static REGION_PICK_BUSY: AtomicBool = AtomicBool::new(false);
-static REGION_PICK_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Generation of the picker that owns the global state, or 0 when idle.
+/// Using a generation (rather than a bare busy flag) makes cleanup atomic:
+/// an old picker can never release or consume a newer picker's state.
+static REGION_PICK_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static REGION_PICK_NEXT: AtomicU64 = AtomicU64::new(1);
+/// Generation for which cancellation was requested, 0 when none.
+static REGION_PICK_CANCEL: AtomicU64 = AtomicU64::new(0);
 
 fn normalized_region(
     start: (i32, i32),
@@ -187,6 +196,77 @@ fn finish_region_pick(region: Option<[f64; 4]>) {
     }
 }
 
+/// Finish only if the state still belongs to `generation`. Window callbacks
+/// use `finish_region_pick`, which is safe because the active window owns the
+/// state until its thread releases the generation.
+fn finish_region_pick_for(generation: u64, region: Option<[f64; 4]>) {
+    let callback = REGION_PICK
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            if guard.as_ref().is_some_and(|state| state.generation == generation) {
+                guard.take().and_then(|state| state.callback)
+            } else {
+                None
+            }
+        });
+    if let Some(callback) = callback {
+        callback(region);
+    }
+}
+
+fn release_region_pick(generation: u64) {
+    let _ = REGION_PICK_ACTIVE.compare_exchange(
+        generation,
+        0,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
+
+fn clear_region_pick_cancel(generation: u64) {
+    let _ = REGION_PICK_CANCEL.compare_exchange(
+        generation,
+        0,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
+
+/// Finish this picker's callback and token. The callback is only consumed if
+/// the state still belongs to `generation`.
+fn abandon_region_pick(generation: u64) {
+    finish_region_pick_for(generation, None);
+    clear_region_pick_cancel(generation);
+    release_region_pick(generation);
+}
+
+/// Read the published HWND only if the state belongs to `generation`. The
+/// picker thread publishes its HWND under the same lock, so a cancellation
+/// request either sees the HWND here or is seen by the thread's post-publish
+/// cancel check.
+fn active_region_pick_hwnd(generation: u64) -> isize {
+    REGION_PICK
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|state| state.generation == generation)
+                .map(|state| state.hwnd)
+        })
+        .unwrap_or(0)
+}
+
+fn post_region_pick_close(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            let hwnd = HWND(hwnd as *mut _);
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn spawn_region_picker(target: [i32; 4], on_done: RegionCallback) -> Result<(), String> {
     let (left, top, right, bottom) = (target[0], target[1], target[2], target[3]);
     let width = right - left;
@@ -194,21 +274,24 @@ pub fn spawn_region_picker(target: [i32; 4], on_done: RegionCallback) -> Result<
     if width < 120 || height < 80 {
         return Err("Окно для выбора области не найдено".into());
     }
-    if REGION_PICK_BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+    let generation = REGION_PICK_NEXT.fetch_add(1, Ordering::SeqCst);
+    if REGION_PICK_ACTIVE
+        .compare_exchange(0, generation, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return Err("Выделение области уже открыто".into());
     }
     if let Ok(mut guard) = REGION_PICK.lock() {
         *guard = Some(RegionPickState {
+            generation,
+            hwnd: 0,
             dragging: false,
             start: (0, 0),
             current: (0, 0),
             callback: Some(on_done),
         });
     } else {
-        REGION_PICK_BUSY.store(false, Ordering::SeqCst);
+        release_region_pick(generation);
         return Err("Не удалось открыть выбор области".into());
     }
 
@@ -239,11 +322,32 @@ pub fn spawn_region_picker(target: [i32; 4], on_done: RegionCallback) -> Result<
         .unwrap_or_default();
 
         if hwnd.0.is_null() {
-            finish_region_pick(None);
-            REGION_PICK_BUSY.store(false, Ordering::SeqCst);
+            abandon_region_pick(generation);
             return;
         }
-        REGION_PICK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        // Publish the HWND under the state lock. `cancel_region_picker` reads
+        // it under the same lock; a request that arrives before publication is
+        // caught by the generation-checked flag below.
+        let published = match REGION_PICK.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(state) if state.generation == generation => {
+                    state.hwnd = hwnd.0 as isize;
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !published {
+            let _ = DestroyWindow(hwnd);
+            abandon_region_pick(generation);
+            return;
+        }
+        if REGION_PICK_CANCEL.load(Ordering::SeqCst) == generation {
+            let _ = DestroyWindow(hwnd);
+            abandon_region_pick(generation);
+            return;
+        }
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -257,20 +361,47 @@ pub fn spawn_region_picker(target: [i32; 4], on_done: RegionCallback) -> Result<
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        REGION_PICK_HWND.store(0, Ordering::SeqCst);
-        REGION_PICK_BUSY.store(false, Ordering::SeqCst);
-        finish_region_pick(None);
+        if let Ok(mut guard) = REGION_PICK.lock()
+            && let Some(state) = guard.as_mut()
+            && state.generation == generation
+        {
+            state.hwnd = 0;
+        }
+        // Release only after the state was consumed/abandoned for this
+        // generation. A new picker cannot start before the active token is
+        // cleared, and the old generation cannot clear a newer token.
+        abandon_region_pick(generation);
     });
     Ok(())
 }
 
-pub fn cancel_region_picker() {
-    let raw = REGION_PICK_HWND.load(Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            let hwnd = HWND(raw as *mut _);
-            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+/// Request cancellation of the active picker and wait briefly for its thread
+/// to release the generation. Returns `true` only once no matching picker
+/// remains active; `false` means cancellation is still in flight.
+pub fn cancel_region_picker() -> bool {
+    let generation = REGION_PICK_ACTIVE.load(Ordering::SeqCst);
+    if generation == 0 {
+        return true;
+    }
+    REGION_PICK_CANCEL.store(generation, Ordering::SeqCst);
+    // Covers the common case where the HWND is already published. If it is
+    // not published yet, the picker thread sees the cancel flag right after
+    // publication and abandons the window before showing it.
+    post_region_pick_close(active_region_pick_hwnd(generation));
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        if REGION_PICK_ACTIVE.load(Ordering::SeqCst) != generation {
+            return true;
         }
+        if Instant::now() >= deadline {
+            // The thread may have published the window just after the first
+            // read. Try once more, then report that cancellation is still in
+            // progress instead of claiming success.
+            post_region_pick_close(active_region_pick_hwnd(generation));
+            return REGION_PICK_ACTIVE.load(Ordering::SeqCst) != generation;
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -711,7 +842,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                         )
                     };
                     if !region.0.is_null() {
-                        let _ = unsafe { SetWindowRgn(hwnd, region, true) };
+                        // On success the system owns the region; on failure
+                        // the caller still owns it and must delete it.
+                        let set = unsafe { SetWindowRgn(hwnd, region, true) };
+                        if set == 0 {
+                            let _ = unsafe { DeleteObject(region) };
+                        }
                     }
                     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                     let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, true) };
@@ -869,5 +1005,74 @@ mod tests {
             overlay_layout(target, None, 1.0, 40),
             OverlayLayout { x: 144, y: 896, width: 1312, height: 76 }
         );
+    }
+
+    #[test]
+    fn old_region_picker_generation_cannot_consume_or_release_the_next_picker() {
+        use std::sync::atomic::AtomicUsize;
+
+        let old_hits = Arc::new(AtomicUsize::new(0));
+        let new_hits = Arc::new(AtomicUsize::new(0));
+        let old_callback_hits = old_hits.clone();
+        let new_callback_hits = new_hits.clone();
+        let old_callback: RegionCallback = Arc::new(move |_| {
+            old_callback_hits.fetch_add(1, Ordering::SeqCst);
+        });
+        let new_callback: RegionCallback = Arc::new(move |_| {
+            new_callback_hits.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Start with picker 1's state, then simulate picker 2 replacing it.
+        {
+            let mut guard = REGION_PICK.lock().unwrap();
+            *guard = Some(RegionPickState {
+                generation: 1,
+                hwnd: 0x1111,
+                dragging: false,
+                start: (0, 0),
+                current: (0, 0),
+                callback: Some(old_callback),
+            });
+        }
+        REGION_PICK_ACTIVE.store(1, Ordering::SeqCst);
+        {
+            let mut guard = REGION_PICK.lock().unwrap();
+            *guard = Some(RegionPickState {
+                generation: 2,
+                hwnd: 0x2222,
+                dragging: false,
+                start: (0, 0),
+                current: (0, 0),
+                callback: Some(new_callback),
+            });
+        }
+        REGION_PICK_ACTIVE.store(2, Ordering::SeqCst);
+        assert_eq!(active_region_pick_hwnd(2), 0x2222);
+        assert_eq!(active_region_pick_hwnd(1), 0);
+
+        // Picker 1 finishes late: it must not take picker 2's callback...
+        finish_region_pick_for(1, None);
+        assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(new_hits.load(Ordering::SeqCst), 0);
+        assert!(REGION_PICK.lock().unwrap().is_some());
+
+        // ...nor clear picker 2's active token.
+        release_region_pick(1);
+        assert_eq!(REGION_PICK_ACTIVE.load(Ordering::SeqCst), 2);
+
+        // A stale generation also cannot clear the newer cancellation request.
+        REGION_PICK_CANCEL.store(2, Ordering::SeqCst);
+        clear_region_pick_cancel(1);
+        assert_eq!(REGION_PICK_CANCEL.load(Ordering::SeqCst), 2);
+        clear_region_pick_cancel(2);
+        assert_eq!(REGION_PICK_CANCEL.load(Ordering::SeqCst), 0);
+
+        // Picker 2 can still finish normally and then releases itself.
+        finish_region_pick_for(2, None);
+        assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(new_hits.load(Ordering::SeqCst), 1);
+        assert!(REGION_PICK.lock().unwrap().is_none());
+        release_region_pick(2);
+        assert_eq!(REGION_PICK_ACTIVE.load(Ordering::SeqCst), 0);
     }
 }

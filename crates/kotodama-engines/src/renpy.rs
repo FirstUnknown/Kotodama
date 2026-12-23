@@ -8,7 +8,7 @@ use flate2::read::ZlibDecoder;
 use regex::Regex;
 use walkdir::WalkDir;
 
-use crate::types::{backup_copy_if_missing, is_meaningful_text, ExtractedEntry, InjectionOutcome};
+use crate::types::{is_meaningful_text, ExtractedEntry, InjectionOutcome};
 
 // ---------------------------------------------------------------------------
 // Minimal, safe Python Pickle VM in pure Rust (supports Pickle protocols 2..5)
@@ -2001,8 +2001,30 @@ pub fn inject_renpy(
     let tl_json_path = game_sub.join("kotodama_tl.json");
     let hook_path = game_sub.join("zz_kotodama.rpy");
     let missed_path = game_sub.join("kotodama_missed.json");
-    backup_copy_if_missing(game_dir, &tl_json_path, backup_root)?;
-    backup_copy_if_missing(game_dir, &hook_path, backup_root)?;
+    let mut files_added = Vec::new();
+    let mut files_modified = Vec::new();
+    let tl_existed = tl_json_path.is_file();
+    if tl_existed {
+        crate::unity::journal_modified_file(backup_root, game_dir, &tl_json_path)?;
+        files_modified.push(tl_json_path.display().to_string());
+    } else {
+        crate::unity::journal_added_file(backup_root, game_dir, &tl_json_path)?;
+        files_added.push("game/kotodama_tl.json".into());
+    }
+    let hook_existed = hook_path.is_file();
+    if hook_existed {
+        crate::unity::journal_modified_file(backup_root, game_dir, &hook_path)?;
+        files_modified.push(hook_path.display().to_string());
+    } else {
+        crate::unity::journal_added_file(backup_root, game_dir, &hook_path)?;
+        files_added.push("game/zz_kotodama.rpy".into());
+    }
+    let missed_existed = missed_path.is_file();
+    if missed_existed {
+        // The hook's runtime data is modified or removed below; keep it recoverable.
+        crate::unity::journal_modified_file(backup_root, game_dir, &missed_path)?;
+        files_modified.push(missed_path.display().to_string());
+    }
 
     fs::write(&tl_json_path, serde_json::to_string_pretty(&table)?)?;
     if missed_path.is_file()
@@ -2463,11 +2485,8 @@ init 999 python:
     fs::write(&hook_path, hook_script)?;
 
     Ok(InjectionOutcome {
-        files_modified: Vec::new(),
-        files_added: vec![
-            "game/kotodama_tl.json".into(),
-            "game/zz_kotodama.rpy".into(),
-        ],
+        files_modified,
+        files_added,
         warnings: Vec::new(),
     })
 }
@@ -3003,5 +3022,103 @@ caption = f"Floor {floor_num} Storage"
         assert!(!is_renpy_internal_key("Начать игру"));
         assert!(!is_renpy_internal_key("Start Game"));
         assert!(!is_renpy_internal_key("Good morning"));
+    }
+
+    #[test]
+    fn inject_renpy_only_marks_new_hooks_as_added() {
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_renpy_journal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        let hook = game.join("zz_kotodama.rpy");
+        fs::write(&hook, "# user-authored hook").unwrap();
+        fs::write(game.join("kotodama_missed.json"), "[\"Dynamic Menu Header\"]").unwrap();
+        let backup_root = root.join("project").join("backup");
+
+        let outcome = inject_renpy(
+            &root,
+            &[("Hello".into(), "Privet".into())],
+            Some(&backup_root),
+        )
+        .unwrap();
+        assert!(
+            outcome.files_added.iter().any(|p| p == "game/kotodama_tl.json"),
+            "new translation table must be added: {:?}",
+            outcome.files_added
+        );
+        assert!(
+            !outcome.files_added.iter().any(|p| p == "game/zz_kotodama.rpy"),
+            "pre-existing hook must not be classified added: {:?}",
+            outcome.files_added
+        );
+        assert!(
+            outcome
+                .files_modified
+                .iter()
+                .any(|p| Path::new(p) == hook),
+            "pre-existing hook must be reported modified: {:?}",
+            outcome.files_modified
+        );
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(backup_root.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let has = |key: &str, rel: &str| {
+            manifest[key]
+                .as_array()
+                .map(|a| a.iter().any(|v| v.as_str() == Some(rel)))
+                .unwrap_or(false)
+        };
+        assert!(has("modified_files", "game/zz_kotodama.rpy"));
+        assert!(!has("added_files", "game/zz_kotodama.rpy"));
+        assert!(has("added_files", "game/kotodama_tl.json"));
+        assert_eq!(
+            fs::read_to_string(backup_root.join("files").join("game").join("zz_kotodama.rpy")).unwrap(),
+            "# user-authored hook"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inject_renpy_journals_hook_even_when_a_write_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_renpy_journal_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let game = root.join("game");
+        fs::create_dir_all(game.join("kotodama_tl.json")).unwrap();
+        let backup_root = root.join("project").join("backup");
+
+        let res = inject_renpy(
+            &root,
+            &[("Hello".into(), "Privet".into())],
+            Some(&backup_root),
+        );
+        assert!(res.is_err(), "writing the table over a directory must fail");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(backup_root.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            manifest["added_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("game/zz_kotodama.rpy")),
+            "the pending hook must already be journaled before the failing write"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

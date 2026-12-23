@@ -3,11 +3,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
-use crate::types::{backup_copy_if_missing, is_meaningful_text, ExtractedEntry, InjectionOutcome};
+use crate::types::{is_meaningful_text, ExtractedEntry, InjectionOutcome};
 
 /// Names of Unity UI/game-object assets are often generic (`Accept Button`,
 /// `Gallery Images Viewport`, ...). They are not visible text and translating
@@ -462,7 +463,9 @@ fn unpack_zip_to(
         } else {
             let existed = out_path.is_file();
             if existed {
-                backup_copy_if_missing(game_dir, &out_path, backup_root)?;
+                journal_modified_file(backup_root, game_dir, &out_path)?;
+            } else {
+                journal_added_file(backup_root, game_dir, &out_path)?;
             }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -585,6 +588,308 @@ fn placeholder_regex_line(src: &str, dst: &str) -> Option<(String, String)> {
     Some((pattern, repl))
 }
 
+// --- Backup journal -----------------------------------------------------------------
+// Engines cannot depend on kotodama-core, so this mirrors the on-disk manifest
+// written by BackupManager. Every snapshot and manifest update happens BEFORE
+// the corresponding game file is overwritten, so a mid-run error or crash still
+// leaves a manifest that restore can use. Unknown manifest fields are preserved.
+
+fn journal_manifest_path(backup_root: &Path) -> std::path::PathBuf {
+    backup_root.join("manifest.json")
+}
+
+fn load_journal_manifest(backup_root: &Path, game_dir: &Path) -> Result<Value> {
+    let mp = journal_manifest_path(backup_root);
+    if !mp.is_file() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return Ok(json!({
+            "game_dir": game_dir.display().to_string(),
+            "created_at": now,
+            "modified_files": [],
+            "added_files": [],
+        }));
+    }
+    let raw = fs::read_to_string(&mp)?;
+    let mut value: Value = serde_json::from_str(&raw)?;
+    let Some(obj) = value.as_object_mut() else {
+        bail!("Повреждён манифест бэкапа: {}", mp.display());
+    };
+    if !obj.contains_key("game_dir") {
+        obj.insert("game_dir".into(), json!(game_dir.display().to_string()));
+    }
+    if !obj.contains_key("created_at") {
+        obj.insert("created_at".into(), json!(0));
+    }
+    for key in ["modified_files", "added_files"] {
+        match obj.get_mut(key) {
+            Some(Value::Array(_)) => {}
+            Some(_) => bail!("Повреждён манифест бэкапа: поле {key} должно быть массивом"),
+            None => {
+                obj.insert(key.into(), Value::Array(Vec::new()));
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn save_journal_manifest(backup_root: &Path, manifest: &Value) -> Result<()> {
+    fs::create_dir_all(backup_root)?;
+    let mp = journal_manifest_path(backup_root);
+    let tmp = backup_root.join("manifest.json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(manifest)?)?;
+    if let Ok(file) = File::open(&tmp) {
+        let _ = file.sync_all();
+    }
+    fs::rename(&tmp, &mp)?;
+    Ok(())
+}
+
+fn journal_contains(manifest: &Value, key: &str, rel: &str) -> bool {
+    manifest
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().any(|v| v.as_str() == Some(rel)))
+        .unwrap_or(false)
+}
+
+fn journal_push(manifest: &mut Value, key: &str, rel: &str) {
+    if let Some(items) = manifest.get_mut(key).and_then(Value::as_array_mut)
+        && !items.iter().any(|v| v.as_str() == Some(rel))
+    {
+        items.push(json!(rel));
+    }
+}
+
+fn journal_remove(manifest: &mut Value, key: &str, rel: &str) {
+    if let Some(items) = manifest.get_mut(key).and_then(Value::as_array_mut) {
+        items.retain(|v| v.as_str() != Some(rel));
+    }
+}
+
+fn journal_rel_path(game_dir: &Path, target: &Path) -> Result<String> {
+    let rel = target
+        .strip_prefix(game_dir)
+        .map_err(|_| anyhow::anyhow!("Цель вне папки игры: {}", target.display()))?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty()
+        || Path::new(&rel)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("Некорректный путь файла игры: {}", target.display());
+    }
+    Ok(rel)
+}
+
+fn journal_marker_path(root: &Path, rel: &str) -> std::path::PathBuf {
+    root.join("completed").join(format!("{rel}.ok"))
+}
+
+fn journal_marker_matches(root: &Path, rel: &str, snapshot: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(journal_marker_path(root, rel)) else {
+        return false;
+    };
+    let Ok(expected) = raw.trim().parse::<u64>() else {
+        return false;
+    };
+    fs::metadata(snapshot).map(|m| m.len()).ok() == Some(expected)
+}
+
+fn write_journal_marker(root: &Path, rel: &str, snapshot: &Path) -> Result<()> {
+    let marker = journal_marker_path(root, rel);
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = marker.with_extension("ok.tmp");
+    fs::write(&tmp, fs::metadata(snapshot)?.len().to_string())?;
+    if let Ok(file) = File::open(&tmp) {
+        let _ = file.sync_all();
+    }
+    fs::rename(&tmp, &marker)?;
+    Ok(())
+}
+
+fn journal_read_chunk(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Byte-for-byte comparison of source and staged snapshot before the atomic
+/// rename; length alone would miss same-length corrupt/partial copies.
+fn journal_files_identical(a: &Path, b: &Path) -> Result<bool> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let na = journal_read_chunk(&mut fa, &mut ba)?;
+        let nb = journal_read_chunk(&mut fb, &mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn quarantine_untrusted_snapshot(root: &Path, rel: &str) -> Result<()> {
+    let dst = root.join("files").join(rel);
+    if !dst.is_file() {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let flat = rel.replace('/', "__").replace('\\', "__");
+    let quarantine = root
+        .join("quarantine")
+        .join(format!("{flat}.{stamp}.unverified"));
+    if let Some(parent) = quarantine.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&dst, &quarantine)?;
+    let _ = fs::remove_file(journal_marker_path(root, rel));
+    Ok(())
+}
+
+/// Stage the snapshot under backup/tmp (outside the scanned files tree), verify
+/// it byte-for-byte, fsync, atomically rename into files/, then write the
+/// completion marker. Partial copies are cleaned up on every error path.
+fn copy_snapshot_atomic(root: &Path, src: &Path, rel: &str, dst: &Path) -> Result<()> {
+    let tmp_dir = root.join("tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let flat = rel.replace('/', "__").replace('\\', "__");
+    let tmp = tmp_dir.join(format!("{flat}.{}.{stamp}.tmp", std::process::id()));
+    let mut renamed = false;
+    let result = (|| -> Result<()> {
+        fs::copy(src, &tmp)?;
+        if let Ok(file) = File::open(&tmp) {
+            let _ = file.sync_all();
+        }
+        if !journal_files_identical(src, &tmp)? {
+            bail!("Резервная копия {rel} не совпадает с исходником; файл не изменён");
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&tmp, dst)?;
+        renamed = true;
+        write_journal_marker(root, rel, dst)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        if renamed {
+            let _ = fs::remove_file(dst);
+            let _ = fs::remove_file(journal_marker_path(root, rel));
+        }
+    }
+    result
+}
+
+/// Snapshot a file that already exists and record it in the manifest before it is
+/// overwritten. Returns an error if the snapshot or manifest cannot be written.
+pub(crate) fn journal_modified_file(
+    backup_root: Option<&Path>,
+    game_dir: &Path,
+    target: &Path,
+) -> Result<()> {
+    let Some(root) = backup_root else {
+        return Ok(());
+    };
+    if !target.is_file() {
+        return Ok(());
+    }
+    let rel = journal_rel_path(game_dir, target)?;
+    let bak = root.join("files").join(&rel);
+    let mut manifest = load_journal_manifest(root, game_dir)?;
+    let was_added = journal_contains(&manifest, "added_files", &rel);
+    let was_modified = journal_contains(&manifest, "modified_files", &rel);
+    let had_backup = bak.is_file();
+    if was_added && !had_backup {
+        // Kotodama created this file: it stays in added_files and is removed on restore.
+        return Ok(());
+    }
+    let marker_valid = had_backup && journal_marker_matches(root, &rel, &bak);
+    // Manifest membership is the legacy completion record; new snapshots also
+    // need a valid completion marker. A bare file under files/ is not trusted.
+    let trusted = was_added || was_modified || marker_valid;
+    if had_backup && !trusted {
+        quarantine_untrusted_snapshot(root, &rel)?;
+    }
+    if was_added && had_backup {
+        // A snapshot proves this path existed before Kotodama: older manifests
+        // may have listed it as added. Promote it to modified so restore keeps
+        // the original instead of deleting it.
+        journal_remove(&mut manifest, "added_files", &rel);
+        if !journal_contains(&manifest, "modified_files", &rel) {
+            journal_push(&mut manifest, "modified_files", &rel);
+        }
+        save_journal_manifest(root, &manifest)?;
+        return Ok(());
+    }
+    if !bak.is_file() {
+        copy_snapshot_atomic(root, target, &rel, &bak)?;
+    }
+    if !journal_contains(&manifest, "modified_files", &rel) {
+        journal_push(&mut manifest, "modified_files", &rel);
+        save_journal_manifest(root, &manifest)?;
+    }
+    Ok(())
+}
+
+/// Record a brand-new file before Kotodama creates it, so a partial run can
+/// still clean it up on restore.
+pub(crate) fn journal_added_file(
+    backup_root: Option<&Path>,
+    game_dir: &Path,
+    target: &Path,
+) -> Result<()> {
+    let Some(root) = backup_root else {
+        return Ok(());
+    };
+    let rel = journal_rel_path(game_dir, target)?;
+    let mut manifest = load_journal_manifest(root, game_dir)?;
+    if journal_contains(&manifest, "modified_files", &rel)
+        || journal_contains(&manifest, "added_files", &rel)
+    {
+        return Ok(());
+    }
+    let bak = root.join("files").join(&rel);
+    if bak.is_file() {
+        if journal_marker_matches(root, &rel, &bak) {
+            journal_push(&mut manifest, "modified_files", &rel);
+            save_journal_manifest(root, &manifest)?;
+            return Ok(());
+        }
+        // Never classify an unverified orphan snapshot as an original.
+        quarantine_untrusted_snapshot(root, &rel)?;
+    }
+    journal_push(&mut manifest, "added_files", &rel);
+    save_journal_manifest(root, &manifest)?;
+    Ok(())
+}
+
 pub fn inject_unity(
     game_dir: &Path,
     resources_dir: Option<&Path>,
@@ -625,7 +930,13 @@ pub fn inject_unity(
     let tl_dir = game_dir.join("BepInEx").join("Translation").join("ru").join("Text");
     fs::create_dir_all(&tl_dir)?;
     let tl_file = tl_dir.join("Kotodama.txt");
-    backup_copy_if_missing(game_dir, &tl_file, backup_root)?;
+    let tl_existed = tl_file.is_file();
+    if tl_existed {
+        journal_modified_file(backup_root, game_dir, &tl_file)?;
+        files_modified.push(tl_file.display().to_string());
+    } else {
+        journal_added_file(backup_root, game_dir, &tl_file)?;
+    }
 
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut regex_lines: HashMap<String, String> = HashMap::new();
@@ -648,13 +959,15 @@ pub fn inject_unity(
     );
     lines.sort();
     fs::write(&tl_file, format!("// Kotodama Translation Table\n{}\n", lines.join("\n")))?;
-    files_added.push("BepInEx/Translation/ru/Text/Kotodama.txt".into());
+    if !tl_existed {
+        files_added.push("BepInEx/Translation/ru/Text/Kotodama.txt".into());
+    }
 
     let cfg_dir = game_dir.join("BepInEx").join("config");
     fs::create_dir_all(&cfg_dir)?;
     let ini_path = cfg_dir.join("AutoTranslatorConfig.ini");
-    backup_copy_if_missing(game_dir, &ini_path, backup_root)?;
     if !ini_path.is_file() {
+        journal_added_file(backup_root, game_dir, &ini_path)?;
         let ini_body = "\
 [Service]
 Endpoint=
@@ -774,6 +1087,211 @@ mod tests {
         assert!(
             txt.contains(r#"r:"^Hello (?<g0>[\s\S]*?)!$"=Привет, ${g0}!"#),
             "regex line missing: {txt}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kotodama_unity_journal_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn inject_unity_classifies_preexisting_kotodama_table_as_modified() {
+        let base = unique_dir("preexisting");
+        let game = base.join("game");
+        let backup_root = base.join("project").join("backup");
+        let tl = game
+            .join("BepInEx")
+            .join("Translation")
+            .join("ru")
+            .join("Text")
+            .join("Kotodama.txt");
+        fs::create_dir_all(tl.parent().unwrap()).unwrap();
+        fs::create_dir_all(game.join("BepInEx").join("config")).unwrap();
+        fs::write(&tl, "user original").unwrap();
+
+        let outcome = inject_unity(
+            &game,
+            None,
+            &[("Hello".to_string(), "Privet".to_string())],
+            Some(&backup_root),
+        )
+        .unwrap();
+        assert!(
+            outcome.files_modified.iter().any(|p| Path::new(p) == tl),
+            "pre-existing Kotodama.txt must be reported modified: {:?}",
+            outcome.files_modified
+        );
+        assert!(
+            !outcome.files_added.iter().any(|p| p.ends_with("Kotodama.txt")),
+            "pre-existing Kotodama.txt must not be classified added: {:?}",
+            outcome.files_added
+        );
+        assert!(outcome.files_added.iter().any(|p| p.ends_with("AutoTranslatorConfig.ini")));
+
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(backup_root.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let has = |key: &str, rel: &str| {
+            manifest[key]
+                .as_array()
+                .map(|a| a.iter().any(|v| v.as_str() == Some(rel)))
+                .unwrap_or(false)
+        };
+        assert!(has(
+            "modified_files",
+            "BepInEx/Translation/ru/Text/Kotodama.txt"
+        ));
+        assert!(!has("added_files", "BepInEx/Translation/ru/Text/Kotodama.txt"));
+        assert!(has(
+            "added_files",
+            "BepInEx/config/AutoTranslatorConfig.ini"
+        ));
+        assert_eq!(
+            fs::read_to_string(
+                backup_root
+                    .join("files")
+                    .join("BepInEx")
+                    .join("Translation")
+                    .join("ru")
+                    .join("Text")
+                    .join("Kotodama.txt")
+            )
+            .unwrap(),
+            "user original"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inject_unity_journals_before_a_midrun_error() {
+        let base = unique_dir("midrun");
+        let game = base.join("game");
+        let backup_root = base.join("project").join("backup");
+        let tl = game
+            .join("BepInEx")
+            .join("Translation")
+            .join("ru")
+            .join("Text")
+            .join("Kotodama.txt");
+        fs::create_dir_all(tl.parent().unwrap()).unwrap();
+        fs::write(&tl, "user original").unwrap();
+        // A file where the config directory should be makes the very next step fail.
+        fs::write(game.join("BepInEx").join("config"), "not a directory").unwrap();
+
+        let res = inject_unity(
+            &game,
+            None,
+            &[("Hello".to_string(), "Privet".to_string())],
+            Some(&backup_root),
+        );
+        assert!(res.is_err());
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(backup_root.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            manifest["modified_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("BepInEx/Translation/ru/Text/Kotodama.txt")),
+            "manifest must already cover the file written before the failure"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                backup_root
+                    .join("files")
+                    .join("BepInEx")
+                    .join("Translation")
+                    .join("ru")
+                    .join("Text")
+                    .join("Kotodama.txt")
+            )
+            .unwrap(),
+            "user original"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unity_journal_replaces_unverified_orphan_snapshot_with_verified_copy() {
+        let base = unique_dir("partial_orphan");
+        let game = base.join("game");
+        let backup_root = base.join("project").join("backup");
+        let rel = "BepInEx/Translation/ru/Text/Kotodama.txt";
+        let tl = game.join(rel);
+        fs::create_dir_all(tl.parent().unwrap()).unwrap();
+        fs::create_dir_all(game.join("BepInEx").join("config")).unwrap();
+        fs::write(&tl, "user original").unwrap();
+        fs::create_dir_all(backup_root.join("files")).unwrap();
+        fs::create_dir_all(backup_root.join("tmp")).unwrap();
+        fs::write(
+            backup_root.join("manifest.json"),
+            serde_json::json!({
+                "game_dir": game.display().to_string(),
+                "created_at": 0,
+                "modified_files": [],
+                "added_files": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Fault injection: an unverified short snapshot sits at the final path
+        // without a completion marker, plus a partial staging file under tmp.
+        let snapshot = backup_root.join("files").join(rel);
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        fs::write(&snapshot, "user").unwrap();
+        fs::write(backup_root.join("tmp").join("orphan.tmp"), "user").unwrap();
+
+        let outcome = inject_unity(
+            &game,
+            None,
+            &[("Hello".to_string(), "Privet".to_string())],
+            Some(&backup_root),
+        )
+        .unwrap();
+        assert!(outcome.files_modified.iter().any(|p| Path::new(p) == tl));
+        assert_eq!(
+            fs::read_to_string(&snapshot).unwrap(),
+            "user original",
+            "journal must replace an unverified partial with a verified full snapshot"
+        );
+        assert!(
+            backup_root
+                .join("completed")
+                .join(format!("{rel}.ok"))
+                .is_file(),
+            "verified snapshot must have a completion marker"
+        );
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(backup_root.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            manifest["modified_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(rel))
+        );
+        assert!(
+            fs::read_dir(backup_root.join("quarantine"))
+                .map(|d| d.flatten().count())
+                .unwrap_or(0)
+                >= 1,
+            "the unverified orphan must be quarantined, not trusted"
         );
         let _ = fs::remove_dir_all(&base);
     }

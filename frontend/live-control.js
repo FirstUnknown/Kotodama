@@ -4,11 +4,30 @@
   const $ = (selector) => document.querySelector(selector);
   const api = () => window.pywebview && window.pywebview.api;
 
+  const POLL_MS = 600;
+  const POLL_MAX_MS = 8000;
+  const CONNECT_MS = 200;
+  const CONNECT_MAX_MS = 5000;
+
   let lastCount = -1;
   let lastCountAt = 0;
   let inFlight = false;
   let toastTimer = 0;
-  let collapsedKnown = false;
+  let lastPollErrorAt = 0;
+
+  let pollTimer = 0;
+  let pollDelay = POLL_MS;
+  let connectTimer = 0;
+  let connectDelay = CONNECT_MS;
+  let sessionStarted = false;
+
+  // Collapse is applied optimistically, then reconciled with overlay_status.
+  // While a click is in flight, or a poll started before it, server state must
+  // not undo the user's choice.
+  let collapseInFlight = false;
+  let collapsePending = null;
+  let collapseEpoch = 0;
+  let lastServerCollapsed = document.body.classList.contains("collapsed");
 
   const setText = (selector, text) => {
     const el = $(selector);
@@ -22,7 +41,28 @@
   }
 
   function applyCollapsed(collapsed) {
-    document.body.classList.toggle("collapsed", collapsed);
+    const next = !!collapsed;
+    const was = document.body.classList.contains("collapsed");
+    if (was === next) return;
+    const active = document.activeElement;
+    document.body.classList.toggle("collapsed", next);
+    // Hiding a focused control drops focus onto <body>. Hand it to the control
+    // that becomes visible instead.
+    if (next) {
+      if (active && active.closest && active.closest("#controlPanel")) {
+        setTimeout(() => {
+          if (!document.body.classList.contains("collapsed")) return;
+          const mini = $("#miniWidget");
+          if (mini) mini.focus();
+        }, 0);
+      }
+    } else if (active === $("#miniWidget")) {
+      setTimeout(() => {
+        if (document.body.classList.contains("collapsed")) return;
+        const collapse = $("#collapseBtn");
+        if (collapse) collapse.focus();
+      }, 0);
+    }
   }
 
   function flash(text, isError = false) {
@@ -35,16 +75,31 @@
     toastTimer = setTimeout(() => toast.classList.remove("show"), 1900);
   }
 
+  function notePollError(err) {
+    console.warn("Kotodama Live panel:", err);
+    setText("#panelLast", "Нет связи с Kotodama");
+    setText("#miniState", "Нет связи с Kotodama");
+    const now = Date.now();
+    if (now - lastPollErrorAt < 4000) return;
+    lastPollErrorAt = now;
+    flash("Нет связи с Kotodama — переподключаюсь…", true);
+  }
+
   async function refresh() {
-    if (inFlight || !api()) return;
+    if (inFlight) return null;
+    if (!api()) {
+      notePollError("API недоступен");
+      return false;
+    }
     inFlight = true;
+    const epoch = collapseEpoch;
     try {
       const st = await api().overlay_status();
-      if (!st) return;
+      if (!st) return false;
 
-      if (st.panel_collapsed != null && !collapsedKnown) {
-        applyCollapsed(!!st.panel_collapsed);
-        collapsedKnown = true;
+      if (st.panel_collapsed != null && epoch === collapseEpoch) {
+        lastServerCollapsed = !!st.panel_collapsed;
+        if (!collapseInFlight && collapsePending === null) applyCollapsed(lastServerCollapsed);
       }
 
       const settings = st.settings || {};
@@ -86,11 +141,48 @@
       } else {
         setText("#panelPerf", "OCR — · перевод —");
       }
+      return true;
     } catch (err) {
-      console.warn("Kotodama Live panel:", err);
+      notePollError(err);
+      return false;
     } finally {
       inFlight = false;
     }
+  }
+
+  async function flushCollapse() {
+    if (collapseInFlight || collapsePending === null) return;
+    collapseInFlight = true;
+    const desired = collapsePending;
+    collapsePending = null;
+    try {
+      const r = await api().overlay_panel_collapse(desired);
+      if (!r || !r.ok) throw new Error((r && r.error) || "Не удалось изменить панель");
+      lastServerCollapsed = typeof r.collapsed === "boolean" ? r.collapsed : desired;
+    } catch (err) {
+      console.warn("Kotodama Live panel:", err);
+      flash("Не удалось изменить панель", true);
+    } finally {
+      collapseInFlight = false;
+      collapseEpoch++;
+      if (collapsePending !== null) {
+        applyCollapsed(collapsePending);
+        flushCollapse();
+      } else {
+        applyCollapsed(lastServerCollapsed);
+      }
+    }
+  }
+
+  function setCollapsed(desired) {
+    if (!api()) {
+      flash("Нет связи с Kotodama", true);
+      return;
+    }
+    collapsePending = desired;
+    collapseEpoch++;
+    applyCollapsed(desired);
+    flushCollapse();
   }
 
   async function withApi(action) {
@@ -108,17 +200,12 @@
 
   function bind() {
     const collapse = $("#collapseBtn");
-    if (collapse) collapse.addEventListener("click", () => {
-      collapsedKnown = true;
-      applyCollapsed(true);
-      withApi((a) => a.overlay_panel_collapse(true));
-    });
+    if (collapse) collapse.addEventListener("click", () => setCollapsed(true));
 
     const mini = $("#miniWidget");
     if (mini) mini.addEventListener("click", () => {
-      collapsedKnown = true;
-      applyCollapsed(false);
-      withApi((a) => a.overlay_panel_collapse(false)).then(refresh);
+      setCollapsed(false);
+      refresh();
     });
 
     const toggle = $("#toggleTranslateBtn");
@@ -144,18 +231,34 @@
     if (settings) settings.addEventListener("click", () => withApi((a) => a.overlay_panel_open_settings()));
   }
 
+  async function poll() {
+    const ok = await refresh();
+    clearTimeout(pollTimer);
+    if (ok === false) pollDelay = Math.min(POLL_MAX_MS, Math.max(1000, pollDelay * 2));
+    else pollDelay = POLL_MS;
+    pollTimer = setTimeout(poll, pollDelay);
+  }
+
   async function start() {
+    if (sessionStarted) return;
     if (!api()) {
-      setTimeout(start, 100);
+      connectDelay = Math.min(CONNECT_MAX_MS, Math.round(connectDelay * 1.8));
+      setText("#panelLast", "Подключение к Kotodama…");
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(start, connectDelay);
       return;
     }
+    sessionStarted = true;
+    clearTimeout(connectTimer);
     try {
       await api().overlay_panel_ready();
     } catch (err) {
       console.warn("Kotodama Live panel:", err);
+      notePollError(err);
     }
-    await refresh();
-    setInterval(refresh, 600);
+    pollDelay = await refresh() === false ? 1000 : POLL_MS;
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, pollDelay);
   }
 
   bind();

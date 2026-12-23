@@ -3,6 +3,8 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
+use crate::backup::{BackupManager, BackupManifest};
+
 fn add_plugin_entry(raw: &str, plugin_name: &str, entry_json: &str) -> Option<String> {
     if raw.contains(&format!("\"name\":\"{plugin_name}\"")) {
         return None;
@@ -54,33 +56,73 @@ fn remove_plugin_entry(raw: &str, plugin_name: &str) -> Option<String> {
 
 pub struct FontFixer;
 
-/// Save the original of a file Kotodama is about to overwrite. The backup uses the
-/// same `backup/files/...` layout as BackupManager, so a normal project restore
-/// returns the exact original even for plugins.js, override.cfg and gamefont.css.
-fn backup_original(project_dir: Option<&Path>, game_path: &Path, target: &Path) {
-    let Some(project_dir) = project_dir else { return };
-    let Ok(rel) = target.strip_prefix(game_path) else { return };
+/// Result of applying font fixes. `modified_files` were snapshotted before being
+/// overwritten; `added_files` did not exist beforehand and are registered for
+/// removal on restore.
+#[derive(Debug, Clone, Default)]
+pub struct FontFixOutcome {
+    pub applied: Vec<String>,
+    pub modified_files: Vec<String>,
+    pub added_files: Vec<String>,
+}
+
+fn relative_game_path(game_path: &Path, target: &Path) -> Result<String> {
+    let rel = target
+        .strip_prefix(game_path)
+        .map_err(|_| anyhow::anyhow!("Цель вне папки игры: {}", target.display()))?;
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let dst = project_dir.join("backup").join("files").join(&rel);
-    if dst.exists() || !target.is_file() {
-        return;
-    }
-    if let Some(parent) = dst.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::copy(target, &dst);
-    // Register in the manifest when one exists. The pipeline appends FontFixer
-    // outputs to the manifest after calling fix(), but standalone callers still
-    // benefit from this best-effort registration.
-    let mp = project_dir.join("backup").join("manifest.json");
-    if let Ok(raw) = fs::read_to_string(&mp)
-        && let Ok(mut manifest) = serde_json::from_str::<crate::backup::BackupManifest>(&raw)
+    if rel.is_empty()
+        || Path::new(&rel)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
-        if !manifest.modified_files.contains(&rel) {
-            manifest.modified_files.push(rel);
-            let _ = crate::backup::BackupManager::save_manifest(project_dir, &manifest);
+        bail!("Некорректный путь файла шрифта: {}", target.display());
+    }
+    Ok(rel)
+}
+
+/// Journal a font file before Kotodama writes it. Existing files are snapshotted
+/// (and the manifest saved) before the write; new files are recorded as created
+/// so restore removes only proven Kotodama-created paths.
+fn prepare_font_target(
+    project_dir: Option<&Path>,
+    game_path: &Path,
+    target: &Path,
+    modified: &mut Vec<String>,
+    added: &mut Vec<String>,
+) -> Result<()> {
+    let Some(project_dir) = project_dir else {
+        return Ok(());
+    };
+    let rel = relative_game_path(game_path, target)?;
+    if target.exists() && !target.is_file() {
+        bail!("Цель шрифта занята каталогом: {}", target.display());
+    }
+    if target.is_file() {
+        // A path recorded as added and without a snapshot is a file Kotodama
+        // created on a previous run. It is still Kotodama-owned (not modified):
+        // keeping it in added avoids a false "manifest incomplete" warning and
+        // lets restore delete it. A legacy added+snapshot entry is promoted by
+        // snapshot_file to modified so the user's original is preserved.
+        let manifest = BackupManager::try_load_manifest(project_dir, game_path)?;
+        let snapshot = BackupManager::backup_root(project_dir).join("files").join(&rel);
+        if manifest.added_files.contains(&rel) && !snapshot.is_file() {
+            if !added.contains(&rel) {
+                added.push(rel);
+            }
+            return Ok(());
+        }
+        BackupManager::snapshot_file(project_dir, game_path, &rel)?;
+        if !modified.contains(&rel) {
+            modified.push(rel);
+        }
+    } else {
+        BackupManager::record_added_file(project_dir, game_path, &rel)?;
+        if !added.contains(&rel) {
+            added.push(rel);
         }
     }
+    Ok(())
 }
 
 /// Copy a new file only through a temporary sibling and rename, so a crash never
@@ -97,7 +139,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
 impl FontFixer {
     pub fn fix(game_path: &Path, resources_dir: &Path) -> Result<Vec<String>> {
-        Self::fix_with_project(game_path, resources_dir, None)
+        Self::fix_with_project(game_path, resources_dir, None).map(|o| o.applied)
     }
 
     /// Same as `fix`, but records originals in the project's backup manifest when available.
@@ -105,7 +147,7 @@ impl FontFixer {
         game_path: &Path,
         resources_dir: &Path,
         project_dir: Option<&Path>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<FontFixOutcome> {
         if !game_path.is_dir() {
             bail!("Папка игры не найдена: {}", game_path.display());
         }
@@ -115,6 +157,8 @@ impl FontFixer {
         }
 
         let mut applied = Vec::new();
+        let mut modified_files = Vec::new();
+        let mut added_files = Vec::new();
 
         // 1. Unity (BepInEx)
         let has_unity_data = fs::read_dir(game_path)
@@ -127,7 +171,13 @@ impl FontFixer {
             let dst_dir = game_path.join("BepInEx").join("Translation").join("ru").join("Fonts");
             fs::create_dir_all(&dst_dir)?;
             let font_dst = dst_dir.join("PT_Sans.ttf");
-            backup_original(project_dir, game_path, &font_dst);
+            prepare_font_target(
+                project_dir,
+                game_path,
+                &font_dst,
+                &mut modified_files,
+                &mut added_files,
+            )?;
             fs::copy(&font_src, &font_dst)?;
 
             let ini_path = game_path.join("BepInEx").join("config").join("AutoTranslatorConfig.ini");
@@ -137,7 +187,13 @@ impl FontFixer {
                 // (or an asset bundle), not a bare .ttf file in Translation/Fonts.
                 // "PT_Sans.ttf" produced "override font is not available" at startup.
                 if txt.contains("OverrideFont=") && !txt.contains("OverrideFont=Segoe UI") {
-                    backup_original(project_dir, game_path, &ini_path);
+                    prepare_font_target(
+                        project_dir,
+                        game_path,
+                        &ini_path,
+                        &mut modified_files,
+                        &mut added_files,
+                    )?;
                     let updated: Vec<String> = txt
                         .lines()
                         .map(|l| {
@@ -159,7 +215,13 @@ impl FontFixer {
             let fonts_dir = game_path.join("game").join("fonts");
             fs::create_dir_all(&fonts_dir)?;
             let font_dst = fonts_dir.join("PT_Sans.ttf");
-            backup_original(project_dir, game_path, &font_dst);
+            prepare_font_target(
+                project_dir,
+                game_path,
+                &font_dst,
+                &mut modified_files,
+                &mut added_files,
+            )?;
             fs::copy(&font_src, &font_dst)?;
 
             let rpy_code = "\
@@ -196,12 +258,38 @@ init 999 python:
         if hasattr(gui, 'interface_text_size') and isinstance(gui.interface_text_size, (int, float)):
             gui.interface_text_size = min(38, int(round(gui.interface_text_size * _ko_scale)))
 ";
-            backup_original(project_dir, game_path, &game_path.join("game").join("zz_kotodama_font.rpy"));
+            prepare_font_target(
+                project_dir,
+                game_path,
+                &game_path.join("game").join("zz_kotodama_font.rpy"),
+                &mut modified_files,
+                &mut added_files,
+            )?;
             write_atomic(&game_path.join("game").join("zz_kotodama_font.rpy"), rpy_code.as_bytes())?;
             // Clean up legacy path in tl/russian if present from older runs
             let legacy = game_path.join("game").join("tl").join("russian").join("font_override.rpy");
             if legacy.is_file() {
-                let _ = fs::remove_file(&legacy);
+                // Make the legacy cleanup recoverable too: snapshot and register
+                // it before removing, so restore brings the old file back.
+                prepare_font_target(
+                    project_dir,
+                    game_path,
+                    &legacy,
+                    &mut modified_files,
+                    &mut added_files,
+                )?;
+                fs::remove_file(&legacy)?;
+                let legacy_rpyc = legacy.with_extension("rpyc");
+                if legacy_rpyc.is_file() {
+                    prepare_font_target(
+                        project_dir,
+                        game_path,
+                        &legacy_rpyc,
+                        &mut modified_files,
+                        &mut added_files,
+                    )?;
+                    fs::remove_file(&legacy_rpyc)?;
+                }
             }
             applied.push("Ren'Py (game/zz_kotodama_font.rpy + fonts/PT_Sans.ttf)".into());
         }
@@ -209,7 +297,13 @@ init 999 python:
         // 3. RPG Maker MV / MZ
         for fonts_sub in [game_path.join("fonts"), game_path.join("www").join("fonts")] {
             if fonts_sub.is_dir() {
-                backup_original(project_dir, game_path, &fonts_sub.join("PT_Sans.ttf"));
+                prepare_font_target(
+                    project_dir,
+                    game_path,
+                    &fonts_sub.join("PT_Sans.ttf"),
+                    &mut modified_files,
+                    &mut added_files,
+                )?;
                 fs::copy(&font_src, fonts_sub.join("PT_Sans.ttf"))?;
                 let css_file = fonts_sub.join("gamefont.css");
                 if css_file.is_file() {
@@ -217,7 +311,13 @@ init 999 python:
                     if !bak_css.exists() {
                         fs::copy(&css_file, &bak_css)?;
                     }
-                    backup_original(project_dir, game_path, &css_file);
+                    prepare_font_target(
+                        project_dir,
+                        game_path,
+                        &css_file,
+                        &mut modified_files,
+                        &mut added_files,
+                    )?;
                     let css_txt = "\
 @font-face {
     font-family: GameFont;
@@ -470,7 +570,13 @@ body, * {
         };
     }
 })();"##;
-                backup_original(project_dir, game_path, &js_sub.join("KotodamaChoices.js"));
+                prepare_font_target(
+                    project_dir,
+                    game_path,
+                    &js_sub.join("KotodamaChoices.js"),
+                    &mut modified_files,
+                    &mut added_files,
+                )?;
                 write_atomic(&js_sub.join("KotodamaChoices.js"), choice_code.as_bytes())?;
                 if let Some(js_root) = js_sub.parent() {
                     let pjs = js_root.join("plugins.js");
@@ -496,7 +602,13 @@ body, * {
                             pjs_changed = true;
                         }
                         if pjs_changed {
-                            backup_original(project_dir, game_path, &pjs);
+                            prepare_font_target(
+                                project_dir,
+                                game_path,
+                                &pjs,
+                                &mut modified_files,
+                                &mut added_files,
+                            )?;
                             write_atomic(&pjs, p_txt.as_bytes())?;
                         }
                     }
@@ -522,7 +634,7 @@ body, * {
                 let is_pure_koto = raw.trim() == "[internationalization]\nlocale/locale=\"ru\"";
                 let bak = game_path.join("override.cfg.kotodama_bak");
                 if !is_pure_koto && !bak.exists() {
-                    let _ = fs::copy(&override_cfg, &bak);
+                    fs::copy(&override_cfg, &bak)?;
                 }
                 raw
             } else {
@@ -530,7 +642,13 @@ body, * {
             };
             if !cfg_txt.contains("PT_Sans.ttf") {
                 let root_font = game_path.join("PT_Sans.ttf");
-                backup_original(project_dir, game_path, &root_font);
+                prepare_font_target(
+                    project_dir,
+                    game_path,
+                    &root_font,
+                    &mut modified_files,
+                    &mut added_files,
+                )?;
                 fs::copy(&font_src, &root_font)?;
                 if !cfg_txt.is_empty() && !cfg_txt.ends_with('\n') {
                     cfg_txt.push('\n');
@@ -539,7 +657,13 @@ body, * {
                     cfg_txt.push_str("[gui]\n");
                 }
                 cfg_txt.push_str("theme/custom_font=\"res://PT_Sans.ttf\"\n");
-                backup_original(project_dir, game_path, &override_cfg);
+                prepare_font_target(
+                    project_dir,
+                    game_path,
+                    &override_cfg,
+                    &mut modified_files,
+                    &mut added_files,
+                )?;
                 write_atomic(&override_cfg, cfg_txt.as_bytes())?;
                 applied.push("Godot Engine (override.cfg -> PT_Sans.ttf)".into());
             }
@@ -547,15 +671,70 @@ body, * {
 
         if applied.is_empty() {
             let root_font = game_path.join("PT_Sans.ttf");
-            backup_original(project_dir, game_path, &root_font);
+            prepare_font_target(
+                project_dir,
+                game_path,
+                &root_font,
+                &mut modified_files,
+                &mut added_files,
+            )?;
             fs::copy(&font_src, &root_font)?;
             applied.push("Общий инжектор: PT_Sans.ttf скопирован в корень игры".into());
         }
 
-        Ok(applied)
+        Ok(FontFixOutcome {
+            applied,
+            modified_files,
+            added_files,
+        })
     }
 
+    /// Conservative font cleanup without project context. Only files whose content
+    /// proves they were generated by Kotodama are removed; nothing else is deleted.
+    /// Prefer `restore_with_project` when a project is available: it also removes
+    /// files that the backup manifest proves Kotodama created.
     pub fn restore(game_path: &Path) -> Result<Vec<String>> {
+        Self::restore_with_manifest(game_path, None)
+    }
+
+    /// Restore font hooks using the project's backup manifest. Modified files are
+    /// left for `BackupManager::restore_game` (which restores their snapshot);
+    /// only files recorded as newly created (and not also snapshotted) are deleted.
+    pub fn restore_with_project(game_path: &Path, project_dir: &Path) -> Result<Vec<String>> {
+        let manifest = BackupManager::try_load_manifest(project_dir, game_path)?;
+        Self::restore_with_manifest(game_path, Some(&manifest))
+    }
+
+    fn restore_with_manifest(
+        game_path: &Path,
+        manifest: Option<&BackupManifest>,
+    ) -> Result<Vec<String>> {
+        fn rel_for(game_path: &Path, path: &Path) -> Option<String> {
+            path.strip_prefix(game_path)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        }
+        // A manifest entry wins over content heuristics: modified (snapshotted)
+        // files are restored by BackupManager and must never be deleted here.
+        let may_remove = |path: &Path, marker: Option<&str>| -> bool {
+            if let Some(manifest) = manifest
+                && let Some(rel) = rel_for(game_path, path)
+            {
+                if manifest.modified_files.iter().any(|r| r == &rel) {
+                    return false;
+                }
+                if manifest.added_files.iter().any(|r| r == &rel) {
+                    return true;
+                }
+            }
+            match marker {
+                Some(marker) => fs::read_to_string(path)
+                    .map(|s| s.contains(marker))
+                    .unwrap_or(false),
+                None => false,
+            }
+        };
+
         let mut restored = Vec::new();
         for fonts_sub in [game_path.join("fonts"), game_path.join("www").join("fonts")] {
             let bak = fonts_sub.join("gamefont.css.bak");
@@ -565,23 +744,53 @@ body, * {
                 restored.push("Восстановлен RPG Maker gamefont.css".into());
             }
             let pt = fonts_sub.join("PT_Sans.ttf");
-            if pt.is_file() {
+            if pt.is_file() && may_remove(&pt, None) {
                 let _ = fs::remove_file(pt);
+                restored.push("Удалён RPG Maker fonts/PT_Sans.ttf".into());
             }
         }
 
-        for f in [
-            game_path.join("game").join("zz_kotodama_font.rpy"),
-            game_path.join("game").join("zz_kotodama_font.rpyc"),
-            game_path.join("game").join("tl").join("russian").join("font_override.rpy"),
-            game_path.join("game").join("tl").join("russian").join("font_override.rpyc"),
-            game_path.join("game").join("fonts").join("PT_Sans.ttf"),
+        let is_modified = |path: &Path| -> bool {
+            manifest
+                .and_then(|m| {
+                    rel_for(game_path, path)
+                        .map(|rel| m.modified_files.iter().any(|r| r == &rel))
+                })
+                .unwrap_or(false)
+        };
+
+        // A compiled .rpyc has no readable text marker, but when its .rpy is
+        // proven Kotodama-owned (manifest added or generated content) the pair
+        // belongs to the hook and both should be removed. Modified files remain
+        // protected by the manifest and are restored from snapshots instead.
+        for (rpy, rpyc, marker) in [
+            (
+                game_path.join("game").join("zz_kotodama_font.rpy"),
+                game_path.join("game").join("zz_kotodama_font.rpyc"),
+                Some("Kotodama Cyrillic Font Override"),
+            ),
+            (
+                game_path.join("game").join("tl").join("russian").join("font_override.rpy"),
+                game_path.join("game").join("tl").join("russian").join("font_override.rpyc"),
+                Some("Kotodama"),
+            ),
         ] {
-            if f.is_file() {
-                let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let _ = fs::remove_file(&f);
-                restored.push(format!("Удалён Ren'Py {name}"));
+            let pair_owned = (rpy.is_file() && may_remove(&rpy, marker))
+                || (rpyc.is_file() && may_remove(&rpyc, None));
+            if pair_owned {
+                for f in [&rpy, &rpyc] {
+                    if f.is_file() && !is_modified(f) {
+                        let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let _ = fs::remove_file(f);
+                        restored.push(format!("Удалён Ren'Py {name}"));
+                    }
+                }
             }
+        }
+        let renpy_font = game_path.join("game").join("fonts").join("PT_Sans.ttf");
+        if renpy_font.is_file() && may_remove(&renpy_font, None) {
+            let _ = fs::remove_file(&renpy_font);
+            restored.push("Удалён Ren'Py PT_Sans.ttf".into());
         }
 
         for js_sub in [
@@ -589,7 +798,7 @@ body, * {
             game_path.join("www").join("js").join("plugins"),
         ] {
             let cp = js_sub.join("KotodamaChoices.js");
-            if cp.is_file() {
+            if cp.is_file() && may_remove(&cp, Some("Kotodama Text Auto-Fit")) {
                 let _ = fs::remove_file(cp);
                 restored.push("Удалён RPG Maker KotodamaChoices.js".into());
             }
@@ -625,7 +834,9 @@ body, * {
                     .filter(|l| !l.contains("PT_Sans.ttf"))
                     .collect();
                 if cleaned.is_empty() {
-                    let _ = fs::remove_file(&override_cfg);
+                    if may_remove(&override_cfg, Some("PT_Sans.ttf")) {
+                        let _ = fs::remove_file(&override_cfg);
+                    }
                 } else {
                     fs::write(&override_cfg, format!("{}\n", cleaned.join("\n")))?;
                 }
@@ -637,8 +848,9 @@ body, * {
             game_path.join("PT_Sans.ttf"),
             game_path.join("BepInEx").join("Translation").join("ru").join("Fonts").join("PT_Sans.ttf"),
         ] {
-            if extra.is_file() {
+            if extra.is_file() && may_remove(&extra, None) {
                 let _ = fs::remove_file(&extra);
+                restored.push("Удалён Kotodama PT_Sans.ttf".into());
             }
         }
 
@@ -703,6 +915,158 @@ mod tests {
         let arr2: serde_json::Value = serde_json::from_str(&after_restore[lb2..=rb2]).unwrap();
         assert_eq!(arr2.as_array().unwrap().len(), 1);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn font_fixture(label: &str) -> std::path::PathBuf {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("kotodama_fonts_{label}_{uniq}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("res").join("fonts")).unwrap();
+        fs::write(root.join("res").join("fonts").join("PT_Sans-Web-Regular.ttf"), b"new font").unwrap();
+        fs::create_dir_all(root.join("game").join("www").join("fonts")).unwrap();
+        fs::create_dir_all(root.join("game").join("www").join("js").join("plugins")).unwrap();
+        root
+    }
+
+    #[test]
+    fn pre_existing_files_with_kotodama_names_are_restored_not_deleted() {
+        let root = font_fixture("preexisting");
+        let game = root.join("game");
+        let proj = root.join("project");
+        let fonts = game.join("www").join("fonts");
+        let plugins = game.join("www").join("js").join("plugins");
+        let choices = plugins.join("KotodamaChoices.js");
+        let pt = fonts.join("PT_Sans.ttf");
+        let pjs = game.join("www").join("js").join("plugins.js");
+        fs::write(&choices, "// user-authored choices plugin").unwrap();
+        fs::write(&pt, "user font").unwrap();
+        fs::write(&pjs, "var $plugins = [{\"name\":\"Core\"}];").unwrap();
+
+        let outcome =
+            FontFixer::fix_with_project(&game, &root.join("res"), Some(&proj)).unwrap();
+        assert!(
+            outcome.modified_files.iter().any(|p| p == "www/js/plugins/KotodamaChoices.js"),
+            "pre-existing plugin must be classified as modified: {:?}",
+            outcome.modified_files
+        );
+        assert!(
+            !outcome.added_files.iter().any(|p| p == "www/js/plugins/KotodamaChoices.js"),
+            "pre-existing plugin must never be classified as added: {:?}",
+            outcome.added_files
+        );
+        assert!(outcome.modified_files.iter().any(|p| p == "www/fonts/PT_Sans.ttf"));
+        assert!(outcome.added_files.iter().any(|p| p == "www/fonts/gamefont.css") == false);
+
+        // Same order as the app's restore: project-aware font cleanup (which must
+        // not delete modified files), then the backup manager restores snapshots.
+        FontFixer::restore_with_project(&game, &proj).unwrap();
+        assert!(choices.is_file(), "modified files must not be deleted before snapshot restore");
+        assert!(pt.is_file(), "modified files must not be deleted before snapshot restore");
+        BackupManager::restore_game(&proj, &game).unwrap();
+        assert_eq!(fs::read_to_string(&choices).unwrap(), "// user-authored choices plugin");
+        assert_eq!(fs::read_to_string(&pt).unwrap(), "user font");
+        assert!(!fs::read_to_string(&pjs).unwrap().contains("KotodamaChoices"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_without_manifest_does_not_delete_ambiguous_font_files() {
+        let root = font_fixture("ambiguous");
+        let game = root.join("game");
+        let pt = game.join("www").join("fonts").join("PT_Sans.ttf");
+        let choices = game.join("www").join("js").join("plugins").join("KotodamaChoices.js");
+        fs::write(&pt, "user font").unwrap();
+        fs::write(&choices, "// user choices").unwrap();
+
+        FontFixer::restore(&game).unwrap();
+        assert!(pt.is_file(), "PT_Sans.ttf without a manifest is not proven Kotodama-created");
+        assert!(choices.is_file(), "a user file with a Kotodama name must not be deleted");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_fails_before_overwrite_when_backup_manifest_is_corrupt() {
+        let root = font_fixture("corruptmanifest");
+        let game = root.join("game");
+        let proj = root.join("project");
+        let pt = game.join("www").join("fonts").join("PT_Sans.ttf");
+        fs::write(&pt, "user font").unwrap();
+        fs::create_dir_all(proj.join("backup")).unwrap();
+        fs::write(proj.join("backup").join("manifest.json"), "{not json").unwrap();
+
+        let res = FontFixer::fix_with_project(&game, &root.join("res"), Some(&proj));
+        assert!(res.is_err(), "a corrupt manifest must abort the fix before writing");
+        assert_eq!(fs::read_to_string(&pt).unwrap(), "user font");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeat_font_fix_keeps_kotodama_created_files_classified_as_added() {
+        let root = font_fixture("repeat_owned");
+        let game = root.join("game");
+        let res = root.join("res");
+        let proj = root.join("project");
+
+        let first = FontFixer::fix_with_project(&game, &res, Some(&proj)).unwrap();
+        assert!(first.added_files.iter().any(|p| p == "www/fonts/PT_Sans.ttf"));
+        assert!(first.added_files.iter().any(|p| p == "www/js/plugins/KotodamaChoices.js"));
+
+        // Second run sees files Kotodama created itself. They must stay "added"
+        // (no snapshot), not become "modified" and trigger a false manifest gap.
+        let second = FontFixer::fix_with_project(&game, &res, Some(&proj)).unwrap();
+        for rel in ["www/fonts/PT_Sans.ttf", "www/js/plugins/KotodamaChoices.js"] {
+            assert!(second.added_files.iter().any(|p| p == rel), "{rel} should be added");
+            assert!(!second.modified_files.iter().any(|p| p == rel), "{rel} must not be modified");
+        }
+
+        // Recording a repeat-run outcome is a harmless no-op for a correctly
+        // added path without a snapshot (no false manifest-incomplete warning).
+        BackupManager::record_modified_file(&proj, &game, "www/fonts/PT_Sans.ttf").unwrap();
+        let manifest = BackupManager::try_load_manifest(&proj, &game).unwrap();
+        assert!(manifest.added_files.contains(&"www/fonts/PT_Sans.ttf".to_string()));
+        assert!(!manifest.modified_files.contains(&"www/fonts/PT_Sans.ttf".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_removes_compiled_sibling_when_rpy_hook_is_proven_owned() {
+        let root = font_fixture("rpyc_sibling");
+        let game = root.join("game");
+        let proj = root.join("project");
+        let hook_dir = game.join("game");
+        let legacy_dir = hook_dir.join("tl").join("russian");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let hook_rpy = hook_dir.join("zz_kotodama_font.rpy");
+        let hook_rpyc = hook_dir.join("zz_kotodama_font.rpyc");
+        let legacy_rpy = legacy_dir.join("font_override.rpy");
+        let legacy_rpyc = legacy_dir.join("font_override.rpyc");
+        fs::write(&hook_rpy, "# Kotodama Cyrillic Font Override\ninit 999 python:\n    pass\n").unwrap();
+        fs::write(&hook_rpyc, "compiled hook").unwrap();
+        fs::write(&legacy_rpy, "# Kotodama legacy font override\n").unwrap();
+        fs::write(&legacy_rpyc, "compiled legacy").unwrap();
+
+        // Older manifests proved the .rpy hooks but never listed the compiled
+        // siblings (which have no text marker).
+        let manifest = BackupManifest {
+            game_dir: game.display().to_string(),
+            created_at: 0,
+            modified_files: vec![],
+            added_files: vec![
+                "game/zz_kotodama_font.rpy".into(),
+                "game/tl/russian/font_override.rpy".into(),
+            ],
+        };
+        BackupManager::save_manifest(&proj, &manifest).unwrap();
+
+        FontFixer::restore_with_project(&game, &proj).unwrap();
+        assert!(!hook_rpy.exists());
+        assert!(!hook_rpyc.exists(), "compiled sibling of a proven hook must be removed");
+        assert!(!legacy_rpy.exists());
+        assert!(!legacy_rpyc.exists(), "compiled legacy sibling must be removed with its rpy");
         let _ = fs::remove_dir_all(&root);
     }
 }

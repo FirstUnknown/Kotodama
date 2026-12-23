@@ -5,7 +5,7 @@ pub mod win_ocr;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,11 @@ const OCR_IDLE_DIFF: f64 = 0.015;
 const OCR_WATCH_DIFF: f64 = 0.0015;
 const OCR_TEXT_SETTLE: Duration = Duration::from_millis(550);
 const OCR_WATCH_AFTER_TRANSLATION: Duration = Duration::from_secs(4);
+const LIVE_RECENT_LIMIT: usize = 12;
+const TRANSLATE_RETRY_BASE: Duration = Duration::from_secs(2);
+const TRANSLATE_RETRY_MAX: Duration = Duration::from_secs(30);
+const OCR_RETRY_BASE: Duration = Duration::from_secs(1);
+const OCR_RETRY_MAX: Duration = Duration::from_secs(30);
 
 fn frame_change_requires_ocr(diff: f64, watching: bool, forced: bool, confirm: bool) -> bool {
     forced
@@ -52,6 +57,160 @@ fn decide_ocr_text(
         return OcrTextDecision::Wait;
     }
     OcrTextDecision::Translate
+}
+
+/// Exponential delay after a failed translation. Attempt 1 waits `BASE`,
+/// every further attempt doubles it, and the delay is capped at `MAX`.
+fn translate_retry_delay(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16);
+    TRANSLATE_RETRY_BASE
+        .saturating_mul(1u32 << exponent)
+        .min(TRANSLATE_RETRY_MAX)
+}
+
+/// The text whose translation failed together with its retry deadline.
+#[derive(Debug, Clone)]
+struct TranslateFailure {
+    text: String,
+    attempts: u32,
+    retry_at: Instant,
+}
+
+impl TranslateFailure {
+    fn new(text: &str, now: Instant) -> Self {
+        Self {
+            text: text.to_string(),
+            attempts: 1,
+            retry_at: now + translate_retry_delay(1),
+        }
+    }
+
+    /// Record another failed attempt. A different text starts a fresh backoff.
+    fn next_after(&self, text: &str, now: Instant) -> Self {
+        let attempts = if self.text == text {
+            self.attempts.saturating_add(1)
+        } else {
+            1
+        };
+        Self {
+            text: text.to_string(),
+            attempts,
+            retry_at: now + translate_retry_delay(attempts),
+        }
+    }
+
+    /// Do not let a pending translation retry become due before a newer OCR
+    /// backoff deadline. Attempts and the failed text are preserved.
+    fn defer_until(&mut self, retry_at: Instant) {
+        if retry_at > self.retry_at {
+            self.retry_at = retry_at;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranslateAttemptDecision {
+    /// No failure for this text: translate immediately.
+    Fresh,
+    /// The backoff for this text has elapsed: retry now.
+    RetryDue,
+    /// This text is quarantined until its retry deadline.
+    Backoff,
+}
+
+fn decide_translate_attempt(
+    failure: Option<&TranslateFailure>,
+    ocr_text: &str,
+    now: Instant,
+) -> TranslateAttemptDecision {
+    match failure {
+        Some(failure) if failure.text == ocr_text => {
+            if now >= failure.retry_at {
+                TranslateAttemptDecision::RetryDue
+            } else {
+                TranslateAttemptDecision::Backoff
+            }
+        }
+        _ => TranslateAttemptDecision::Fresh,
+    }
+}
+
+/// Exponential delay after a failed OCR call.
+fn ocr_retry_delay(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16);
+    OCR_RETRY_BASE
+        .saturating_mul(1u32 << exponent)
+        .min(OCR_RETRY_MAX)
+}
+
+/// OCR failures get their own deadline so an unchanged frame is retried, and
+/// so a due translation retry cannot turn into an OCR call on every poll.
+#[derive(Debug, Clone)]
+struct OcrFailure {
+    attempts: u32,
+    retry_at: Instant,
+}
+
+impl OcrFailure {
+    fn new(now: Instant) -> Self {
+        Self {
+            attempts: 1,
+            retry_at: now + ocr_retry_delay(1),
+        }
+    }
+
+    fn next_after(&self, now: Instant) -> Self {
+        let attempts = self.attempts.saturating_add(1);
+        Self {
+            attempts,
+            retry_at: now + ocr_retry_delay(attempts),
+        }
+    }
+}
+
+/// Whether the failure state should force an OCR attempt even on an unchanged
+/// frame. While an OCR backoff is active it owns the schedule: a due
+/// translation failure must wait for the OCR deadline instead of bypassing it.
+fn ocr_failure_forces_retry(
+    ocr_failure: Option<&OcrFailure>,
+    translate_due: bool,
+    now: Instant,
+) -> bool {
+    match ocr_failure {
+        Some(failure) => now >= failure.retry_at,
+        None => translate_due,
+    }
+}
+
+/// Record an OCR error and move any pending translation retry to at least the
+/// new OCR deadline. This keeps the old translation failure from staying due
+/// forever while still preserving its attempt count/text.
+fn record_ocr_failure(
+    previous_ocr: Option<&OcrFailure>,
+    translate_failure: &mut Option<TranslateFailure>,
+    now: Instant,
+) -> OcrFailure {
+    let failure = match previous_ocr {
+        Some(previous) => previous.next_after(now),
+        None => OcrFailure::new(now),
+    };
+    if let Some(translate) = translate_failure.as_mut() {
+        translate.defer_until(failure.retry_at);
+    }
+    failure
+}
+
+fn seed_recent_history(history: &[LivePhrase]) -> VecDeque<LivePhrase> {
+    history.iter().take(LIVE_RECENT_LIMIT).cloned().collect()
+}
+
+fn push_recent_history(recent_q: &mut VecDeque<LivePhrase>, phrase: LivePhrase) {
+    recent_q.push_front(phrase);
+    recent_q.truncate(LIVE_RECENT_LIMIT);
+}
+
+fn generation_matches(generation: &AtomicU64, expected: u64) -> bool {
+    generation.load(Ordering::SeqCst) == expected
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +272,11 @@ pub struct LiveRuntimeSnapshot {
     pub ocr_ok: bool,
     pub ocr_name: String,
     pub ocr_code: Option<String>,
+    /// Last OCR/translation failure. The bridge must forward this field to make
+    /// it visible in the UI; it is intentionally separate from `ocr_code`,
+    /// which describes OCR engine availability.
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl Default for LiveRuntimeSnapshot {
@@ -134,6 +298,7 @@ impl Default for LiveRuntimeSnapshot {
             ocr_ok,
             ocr_name: "windows_ocr".into(),
             ocr_code: if ocr_ok { None } else { Some("no_language".into()) },
+            last_error: None,
         }
     }
 }
@@ -188,6 +353,11 @@ pub struct LiveOverlayController {
     panel_collapsed: AtomicBool,
     regions_by_exe: Arc<Mutex<HashMap<String, [f64; 4]>>>,
     region_picking: Arc<AtomicBool>,
+    /// Monotonic session generation. `stop()` and `start()` bump it so an
+    /// in-flight OCR task can never commit into a newer session.
+    generation: Arc<AtomicU64>,
+    /// Handle of the current OCR task, aborted by `stop()`.
+    task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for LiveOverlayController {
@@ -208,6 +378,8 @@ impl LiveOverlayController {
             panel_collapsed: AtomicBool::new(false),
             regions_by_exe: Arc::new(Mutex::new(HashMap::new())),
             region_picking: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            task_handle: Mutex::new(None),
         }
     }
 
@@ -328,6 +500,7 @@ impl LiveOverlayController {
             st.ocr_name = if use_paddle { "paddle".into() } else { "windows_ocr".into() };
             st.ocr_ok = check_english_ocr_available();
             st.ocr_code = if st.ocr_ok { None } else { Some("no_language".into()) };
+            st.last_error = None;
         }
 
         let self_hwnd = handle.hwnd_raw;
@@ -340,18 +513,34 @@ impl LiveOverlayController {
         let region_picking = self.region_picking.clone();
         let resources_dir = resources_dir.clone();
         let poll_ms = (interval_sec.clamp(0.25, 3.0) * 1000.0) as u64;
+        let generation = self.generation.clone();
+        let task_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut prev_bytes: Vec<u8> = Vec::new();
             let mut last_ocr_text = String::new();
             let mut pending_text: Option<String> = None;
             let mut pending_since = Instant::now();
             let mut watch_until: Option<Instant> = None;
-            let mut recent_q: VecDeque<LivePhrase> = VecDeque::with_capacity(16);
+            let mut translate_failure: Option<TranslateFailure> = None;
+            let mut ocr_failure: Option<OcrFailure> = None;
+            // The saved history is loaded by the app before `start()`. Seed the
+            // queue from it so the first new phrase extends it instead of
+            // replacing `snapshot.recent` with a one-item list.
+            let seeded_history = snapshot
+                .lock()
+                .map(|s| s.recent.clone())
+                .unwrap_or_default();
+            let mut recent_q = seed_recent_history(&seeded_history);
+            recent_q.reserve(16usize.saturating_sub(recent_q.len()));
 
-            while !stop.load(Ordering::SeqCst) {
+            while !stop.load(Ordering::SeqCst)
+                && generation_matches(&generation, task_generation)
+            {
                 tokio::time::sleep(Duration::from_millis(poll_ms)).await;
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst)
+                    || !generation_matches(&generation, task_generation)
+                {
                     break;
                 }
                 if region_picking.load(Ordering::SeqCst) {
@@ -370,8 +559,18 @@ impl LiveOverlayController {
                     || fg.exe_name.eq_ignore_ascii_case("kotodama-app.exe")
                     || fg.exe_name.eq_ignore_ascii_case("kotodama.exe")
                 {
-                    if let Ok(mut s) = snapshot.lock() {
-                        s.game = None;
+                    let current = snapshot
+                        .lock()
+                        .map(|mut s| {
+                            if !generation_matches(&generation, task_generation) {
+                                return false;
+                            }
+                            s.game = None;
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !current {
+                        break;
                     }
                     continue;
                 }
@@ -387,8 +586,12 @@ impl LiveOverlayController {
                             .and_then(|map| map.get(&fg.exe_name).copied())
                     });
 
-                {
-                    if let Ok(mut s) = snapshot.lock() {
+                let current = snapshot
+                    .lock()
+                    .map(|mut s| {
+                        if !generation_matches(&generation, task_generation) {
+                            return false;
+                        }
                         let info = LiveGameInfo {
                             title: fg.title.clone(),
                             exe: fg.exe_name.clone(),
@@ -398,16 +601,30 @@ impl LiveOverlayController {
                         };
                         s.game = Some(info.clone());
                         s.last_game = Some(info);
-                    }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    break;
                 }
 
-                let geometry_changed = if let Ok(mut vis) = visual.lock() {
-                    let changed = vis.target_rect != fg.rect || vis.region != region;
-                    if changed {
-                        vis.target_rect = fg.rect;
-                        vis.region = region;
+                // Keep the generation check under the snapshot lock (same lock
+                // order as the commit path) so `stop()` cannot interleave
+                // between the check and the visual update.
+                let geometry_changed = if let Ok(_state) = snapshot.lock() {
+                    if !generation_matches(&generation, task_generation) {
+                        break;
                     }
-                    changed
+                    if let Ok(mut vis) = visual.lock() {
+                        let changed = vis.target_rect != fg.rect || vis.region != region;
+                        if changed {
+                            vis.target_rect = fg.rect;
+                            vis.region = region;
+                        }
+                        changed
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -432,7 +649,9 @@ impl LiveOverlayController {
                 let Some(Ok(frame)) = cap_res else {
                     continue;
                 };
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst)
+                    || !generation_matches(&generation, task_generation)
+                {
                     break;
                 }
 
@@ -442,8 +661,18 @@ impl LiveOverlayController {
                     || watch_until.is_some_and(|until| now < until);
                 let pending_ready = pending_text.is_some()
                     && now.duration_since(pending_since) >= OCR_TEXT_SETTLE;
+                let retry_due = translate_failure
+                    .as_ref()
+                    .is_some_and(|failure| now >= failure.retry_at);
+                let failure_forces_ocr =
+                    ocr_failure_forces_retry(ocr_failure.as_ref(), retry_due, now);
                 let diff = frame_diff_ratio(&prev_bytes, &frame.bytes);
-                if !frame_change_requires_ocr(diff, watching, forced, pending_ready) {
+                if !frame_change_requires_ocr(
+                    diff,
+                    watching,
+                    forced || failure_forces_ocr,
+                    pending_ready,
+                ) {
                     continue;
                 }
                 let candidate_bytes = frame.bytes.clone();
@@ -451,10 +680,34 @@ impl LiveOverlayController {
                 let frame_start = Instant::now();
                 let ocr_res = {
                     let resources_dir = resources_dir.clone();
+                    let cancel_stop = stop.clone();
+                    let cancel_generation = generation.clone();
                     tokio::task::spawn_blocking(move || {
+                        let cancelled = || {
+                            cancel_stop.load(Ordering::SeqCst)
+                                || !generation_matches(&cancel_generation, task_generation)
+                        };
+                        if cancelled() {
+                            return Err(anyhow::anyhow!("OCR отменён"));
+                        }
                         if use_paddle {
-                            paddle_ocr::recognize(&frame, &resources_dir)
-                                .or_else(|_| recognize_bgra_frame(&frame))
+                            match paddle_ocr::recognize_cancellable(
+                                &frame,
+                                &resources_dir,
+                                &cancelled,
+                            ) {
+                                Ok(output) => Ok(output),
+                                Err(paddle_error) => {
+                                    if cancelled() {
+                                        return Err(anyhow::anyhow!("OCR отменён"));
+                                    }
+                                    recognize_bgra_frame(&frame).map_err(|win_error| {
+                                        anyhow::anyhow!(
+                                            "PaddleOCR: {paddle_error:#}; Windows OCR: {win_error:#}"
+                                        )
+                                    })
+                                }
+                            }
                         } else {
                             recognize_bgra_frame(&frame)
                         }
@@ -462,25 +715,87 @@ impl LiveOverlayController {
                     .await
                     .ok()
                 };
-                let Some(Ok(ocr_out)) = ocr_res else {
+                let Some(ocr_res) = ocr_res else {
                     continue;
                 };
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst)
+                    || !generation_matches(&generation, task_generation)
+                {
                     break;
                 }
+                let ocr_out = match ocr_res {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let message = format!("OCR: {error:#}");
+                        let failed_at = Instant::now();
+                        let failure = record_ocr_failure(
+                            ocr_failure.as_ref(),
+                            &mut translate_failure,
+                            failed_at,
+                        );
+                        let attempts = failure.attempts;
+                        let retry_seconds = failure
+                            .retry_at
+                            .saturating_duration_since(failed_at)
+                            .as_secs();
+                        ocr_failure = Some(failure);
+                        let changed = {
+                            let Ok(mut state) = snapshot.lock() else {
+                                break;
+                            };
+                            if !generation_matches(&generation, task_generation) {
+                                break;
+                            }
+                            let changed = state.last_error.as_deref() != Some(message.as_str());
+                            state.last_error = Some(message.clone());
+                            changed
+                        };
+                        if changed {
+                            eprintln!(
+                                "[kotodama-ocr] {message} (попытка {attempts}, повтор через {retry_seconds} с)"
+                            );
+                        }
+                        pending_text = None;
+                        watch_until = None;
+                        prev_bytes = candidate_bytes;
+                        continue;
+                    }
+                };
+                // A successful OCR call ends any OCR failure backoff.
+                ocr_failure = None;
 
                 let ocr_text = ocr_out.text.trim().to_string();
+                let decision_now = Instant::now();
+                let retry_due_for_text = translate_failure.as_ref().is_some_and(|failure| {
+                    failure.text == ocr_text && decision_now >= failure.retry_at
+                });
                 let stable_elapsed = now.duration_since(pending_since);
                 match decide_ocr_text(
                     &last_ocr_text,
                     pending_text.as_deref(),
                     &ocr_text,
                     stable_elapsed,
-                    forced,
+                    // A due retry of already-translated text must not be
+                    // dropped by the equality check in `decide_ocr_text`.
+                    forced || retry_due_for_text,
                 ) {
                     OcrTextDecision::Ignore => {
                         pending_text = None;
+                        // The quarantined text is no longer on screen (or
+                        // there is no text). Clearing the failure also clears
+                        // the due flag, so an empty frame cannot force an OCR
+                        // call on every poll forever.
+                        translate_failure = None;
                         prev_bytes = candidate_bytes;
+                        // The failed text was discarded (empty or already
+                        // translated), so the error message is stale.
+                        let Ok(mut state) = snapshot.lock() else {
+                            break;
+                        };
+                        if !generation_matches(&generation, task_generation) {
+                            break;
+                        }
+                        state.last_error = None;
                         continue;
                     }
                     OcrTextDecision::Wait => {
@@ -494,6 +809,22 @@ impl LiveOverlayController {
                     OcrTextDecision::Translate => {}
                 }
 
+                // After a failed translation the same text is quarantined
+                // until its exponential backoff deadline. A different text is
+                // fresh and is attempted immediately; the "now" hotkey is an
+                // explicit user retry and bypasses the wait.
+                if !forced
+                    && decide_translate_attempt(
+                        translate_failure.as_ref(),
+                        &ocr_text,
+                        decision_now,
+                    ) == TranslateAttemptDecision::Backoff
+                {
+                    pending_text = None;
+                    prev_bytes = candidate_bytes;
+                    continue;
+                }
+
                 let tr_start = Instant::now();
                 let tr_res = {
                     let translator = translator.clone();
@@ -502,80 +833,150 @@ impl LiveOverlayController {
                         .await
                         .ok()
                 };
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst)
+                    || !generation_matches(&generation, task_generation)
+                {
                     break;
                 }
 
-                if let Some(Ok(tr)) = tr_res
-                    && !tr.trim().is_empty()
-                {
-                    prev_bytes = candidate_bytes;
-                    last_ocr_text = ocr_text.clone();
-                    pending_text = None;
-                    watch_until = Some(Instant::now() + OCR_WATCH_AFTER_TRANSLATION);
+                let tr = match tr_res {
+                    Some(Ok(tr)) if !tr.trim().is_empty() => tr,
+                    other => {
+                        let error = match other {
+                            Some(Ok(_)) => "переводчик вернул пустой перевод".to_string(),
+                            Some(Err(error)) => error,
+                            None => "задача перевода не завершилась".to_string(),
+                        };
+                        let failed_at = Instant::now();
+                        translate_failure = Some(match translate_failure.take() {
+                            Some(previous) => previous.next_after(&ocr_text, failed_at),
+                            None => TranslateFailure::new(&ocr_text, failed_at),
+                        });
+                        pending_text = None;
+                        watch_until = None;
+                        prev_bytes = candidate_bytes;
 
-                    let tr_ms = tr_start.elapsed().as_millis() as u64;
-                    let shown_ms = frame_start.elapsed().as_millis() as u64;
-
-                    recent_q.push_front(LivePhrase {
-                        src: ocr_text.clone(),
-                        tr: tr.clone(),
-                    });
-                    while recent_q.len() > 12 {
-                        recent_q.pop_back();
-                    }
-
-                    if let Ok(mut vis) = visual.lock() {
-                        vis.text = tr.clone();
-                        vis.visible = true;
-                        vis.target_rect = fg.rect;
-                        vis.region = region;
-                    }
-                    if self_hwnd != 0 {
-                        unsafe {
-                            let hwnd = windows::Win32::Foundation::HWND(self_hwnd as *mut _);
-                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                hwnd,
-                                windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
-                                windows::Win32::Foundation::WPARAM(0),
-                                windows::Win32::Foundation::LPARAM(0),
+                        let (attempts, retry_seconds) = {
+                            let failure = translate_failure
+                                .as_ref()
+                                .expect("translation failure was just recorded");
+                            (
+                                failure.attempts,
+                                failure.retry_at.saturating_duration_since(failed_at).as_secs(),
+                            )
+                        };
+                        let changed = {
+                            let Ok(mut state) = snapshot.lock() else {
+                                break;
+                            };
+                            if !generation_matches(&generation, task_generation) {
+                                break;
+                            }
+                            let message = format!("Перевод: {error}");
+                            let changed = state.last_error.as_deref() != Some(message.as_str());
+                            state.last_error = Some(message);
+                            changed
+                        };
+                        if changed {
+                            eprintln!(
+                                "[kotodama-ocr] Ошибка перевода (попытка {attempts}, повтор через {retry_seconds} с): {error}"
                             );
                         }
+                        continue;
                     }
+                };
 
-                    if let Ok(mut st) = snapshot.lock() {
-                        st.count += 1;
-                        st.speed = LiveSpeedStats {
-                            ocr_ms: ocr_out.ocr_ms,
-                            translate_ms: tr_ms,
-                            shown_ms,
-                        };
-                        st.recent = recent_q.iter().cloned().collect();
+                prev_bytes = candidate_bytes;
+                last_ocr_text = ocr_text.clone();
+                pending_text = None;
+                translate_failure = None;
+                watch_until = Some(Instant::now() + OCR_WATCH_AFTER_TRANSLATION);
+
+                let tr_ms = tr_start.elapsed().as_millis() as u64;
+                let shown_ms = frame_start.elapsed().as_millis() as u64;
+
+                // Commit the result only if this task still owns the session.
+                // Holding the snapshot lock while checking the generation also
+                // serializes this commit against `stop()` (which bumps the
+                // generation under the same lock).
+                let Ok(mut state) = snapshot.lock() else {
+                    break;
+                };
+                if !generation_matches(&generation, task_generation) {
+                    break;
+                }
+                push_recent_history(
+                    &mut recent_q,
+                    LivePhrase {
+                        src: ocr_text.clone(),
+                        tr: tr.clone(),
+                    },
+                );
+                if let Ok(mut vis) = visual.lock() {
+                    vis.text = tr.clone();
+                    vis.visible = true;
+                    vis.target_rect = fg.rect;
+                    vis.region = region;
+                }
+                if self_hwnd != 0 {
+                    unsafe {
+                        let hwnd = windows::Win32::Foundation::HWND(self_hwnd as *mut _);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
                     }
                 }
+                state.count += 1;
+                state.speed = LiveSpeedStats {
+                    ocr_ms: ocr_out.ocr_ms,
+                    translate_ms: tr_ms,
+                    shown_ms,
+                };
+                state.recent = recent_q.iter().cloned().collect();
+                state.last_error = None;
             }
         });
+        if let Ok(mut guard) = self.task_handle.lock() {
+            *guard = Some(task);
+        }
     }
 
     pub fn stop(&self) {
         if let Ok(guard) = self.stop_flag.lock() {
             guard.store(true, Ordering::SeqCst);
         }
-        cancel_region_picker();
-        self.region_picking.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.task_handle.lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+        // Bump the generation and clear the visual state while holding the
+        // snapshot lock (the same lock order as the task's commit path), so an
+        // in-flight task either committed before `stop()` returns or will see
+        // a stale generation and drop its result.
+        if let Ok(mut st) = self.snapshot.lock() {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            st.running = false;
+            st.game = None;
+            st.last_error = None;
+            if let Ok(mut vis) = self.visual.lock() {
+                vis.visible = false;
+                vis.text.clear();
+                vis.region = None;
+            }
+        }
+        // Wait briefly for the picker thread; it owns clearing `region_picking`
+        // from its generation-checked callback before it releases the token.
+        // Clearing the gate here would race a newer picker that already took
+        // ownership after the old generation was released.
+        let _ = cancel_region_picker();
         if let Ok(mut guard) = self.overlay_handle.lock()
             && let Some(h) = guard.take()
         {
             h.close();
-        }
-        if let Ok(mut vis) = self.visual.lock() {
-            vis.visible = false;
-            vis.text.clear();
-            vis.region = None;
-        }
-        if let Ok(mut st) = self.snapshot.lock() {
-            st.running = false;
-            st.game = None;
         }
     }
 
@@ -689,5 +1090,210 @@ mod tests {
             decide_ocr_text("", None, "Привет", Duration::from_millis(100), true),
             OcrTextDecision::Translate
         );
+    }
+
+    #[test]
+    fn translation_retry_delay_is_exponential_and_capped() {
+        assert_eq!(translate_retry_delay(0), Duration::from_secs(2));
+        assert_eq!(translate_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(translate_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(translate_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(translate_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(translate_retry_delay(5), Duration::from_secs(30));
+        assert_eq!(translate_retry_delay(50), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn failed_translation_is_quarantined_until_due_or_text_changes() {
+        let now = Instant::now();
+        let failure = TranslateFailure::new("Привет", now);
+        assert_eq!(failure.attempts, 1);
+        assert_eq!(failure.retry_at, now + Duration::from_secs(2));
+
+        assert_eq!(
+            decide_translate_attempt(Some(&failure), "Привет", now),
+            TranslateAttemptDecision::Backoff
+        );
+        assert_eq!(
+            decide_translate_attempt(
+                Some(&failure),
+                "Привет",
+                now + Duration::from_secs(2) - Duration::from_millis(1)
+            ),
+            TranslateAttemptDecision::Backoff
+        );
+        assert_eq!(
+            decide_translate_attempt(Some(&failure), "Привет", now + Duration::from_secs(2)),
+            TranslateAttemptDecision::RetryDue
+        );
+        // A different text is not quarantined by the previous failure.
+        assert_eq!(
+            decide_translate_attempt(Some(&failure), "Другой текст", now),
+            TranslateAttemptDecision::Fresh
+        );
+        assert_eq!(
+            decide_translate_attempt(None, "Привет", now),
+            TranslateAttemptDecision::Fresh
+        );
+
+        let second_attempt = failure.next_after("Привет", now);
+        assert_eq!(second_attempt.attempts, 2);
+        assert_eq!(second_attempt.retry_at, now + Duration::from_secs(4));
+        assert_eq!(
+            decide_translate_attempt(Some(&second_attempt), "Привет", now + Duration::from_secs(2)),
+            TranslateAttemptDecision::Backoff
+        );
+
+        let new_text_attempt = failure.next_after("Другой текст", now);
+        assert_eq!(new_text_attempt.attempts, 1);
+        assert_eq!(new_text_attempt.retry_at, now + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn ocr_retry_delay_is_exponential_and_capped() {
+        assert_eq!(ocr_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(ocr_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(ocr_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(ocr_retry_delay(3), Duration::from_secs(4));
+        assert_eq!(ocr_retry_delay(4), Duration::from_secs(8));
+        assert_eq!(ocr_retry_delay(5), Duration::from_secs(16));
+        assert_eq!(ocr_retry_delay(6), Duration::from_secs(30));
+        assert_eq!(ocr_retry_delay(100), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn unchanged_frame_retries_only_when_ocr_backoff_is_due() {
+        let now = Instant::now();
+        let failure = OcrFailure::new(now);
+        assert_eq!(failure.attempts, 1);
+        assert_eq!(failure.retry_at, now + Duration::from_secs(1));
+
+        // Unchanged frame: no OCR retry while the OCR deadline is pending.
+        assert!(!ocr_failure_forces_retry(Some(&failure), false, now));
+        assert!(!frame_change_requires_ocr(
+            0.0,
+            false,
+            ocr_failure_forces_retry(Some(&failure), false, now),
+            false
+        ));
+
+        // A due translation retry must not bypass an active OCR backoff.
+        assert!(!ocr_failure_forces_retry(Some(&failure), true, now));
+        assert!(!frame_change_requires_ocr(
+            0.0,
+            false,
+            ocr_failure_forces_retry(Some(&failure), true, now),
+            false
+        ));
+
+        // Once the OCR deadline arrives, the unchanged frame is retried.
+        let due = now + Duration::from_secs(1);
+        assert!(ocr_failure_forces_retry(Some(&failure), false, due));
+        assert!(frame_change_requires_ocr(
+            0.0,
+            false,
+            ocr_failure_forces_retry(Some(&failure), true, due),
+            false
+        ));
+
+        // Another failure backs off for longer.
+        let second = failure.next_after(due);
+        assert_eq!(second.attempts, 2);
+        assert_eq!(second.retry_at, due + Duration::from_secs(2));
+        assert!(!ocr_failure_forces_retry(
+            Some(&second),
+            true,
+            due + Duration::from_secs(1)
+        ));
+        assert!(ocr_failure_forces_retry(Some(&second), true, due + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn ocr_error_defers_a_due_translation_retry_without_resetting_attempts() {
+        let now = Instant::now();
+        let translate_due = now + Duration::from_secs(2);
+        let mut translate_failure = Some(TranslateFailure::new("Привет", now));
+        assert_eq!(
+            decide_translate_attempt(translate_failure.as_ref(), "Привет", translate_due),
+            TranslateAttemptDecision::RetryDue
+        );
+
+        let ocr_failure =
+            record_ocr_failure(None, &mut translate_failure, translate_due);
+        assert_eq!(ocr_failure.attempts, 1);
+        assert_eq!(ocr_failure.retry_at, translate_due + Duration::from_secs(1));
+
+        let translate = translate_failure.as_ref().expect("translation failure kept");
+        assert_eq!(translate.text, "Привет");
+        assert_eq!(translate.attempts, 1);
+        assert_eq!(translate.retry_at, ocr_failure.retry_at);
+        assert_eq!(
+            decide_translate_attempt(Some(translate), "Привет", translate_due),
+            TranslateAttemptDecision::Backoff
+        );
+        assert!(!ocr_failure_forces_retry(Some(&ocr_failure), true, translate_due));
+
+        // At the OCR deadline both the OCR retry and the deferred translation
+        // retry become due.
+        let ocr_due = ocr_failure.retry_at;
+        assert!(ocr_failure_forces_retry(Some(&ocr_failure), true, ocr_due));
+        assert_eq!(
+            decide_translate_attempt(translate_failure.as_ref(), "Привет", ocr_due),
+            TranslateAttemptDecision::RetryDue
+        );
+
+        let second =
+            record_ocr_failure(Some(&ocr_failure), &mut translate_failure, ocr_due);
+        assert_eq!(second.attempts, 2);
+        assert_eq!(second.retry_at, ocr_due + Duration::from_secs(2));
+        assert_eq!(
+            translate_failure.as_ref().unwrap().retry_at,
+            second.retry_at
+        );
+        assert!(!ocr_failure_forces_retry(Some(&second), true, ocr_due));
+    }
+
+    #[test]
+    fn seeds_saved_history_and_keeps_new_phrases_in_front() {
+        fn phrase(src: &str) -> LivePhrase {
+            LivePhrase {
+                src: src.to_string(),
+                tr: format!("tr-{src}"),
+            }
+        }
+
+        let loaded = vec![phrase("first"), phrase("second"), phrase("third")];
+        let mut recent_q = seed_recent_history(&loaded);
+        assert_eq!(
+            recent_q.iter().map(|p| p.src.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+
+        push_recent_history(&mut recent_q, phrase("new"));
+        assert_eq!(
+            recent_q.iter().map(|p| p.src.as_str()).collect::<Vec<_>>(),
+            ["new", "first", "second", "third"]
+        );
+        assert_eq!(recent_q.front().unwrap().tr, "tr-new");
+
+        for index in 0..20 {
+            push_recent_history(&mut recent_q, phrase(&format!("extra-{index}")));
+        }
+        assert_eq!(recent_q.len(), LIVE_RECENT_LIMIT);
+        assert_eq!(recent_q.front().unwrap().src, "extra-19");
+        assert_eq!(recent_q.back().unwrap().src, "extra-8");
+
+        let oversized: Vec<LivePhrase> =
+            (0..20).map(|index| phrase(&format!("saved-{index}"))).collect();
+        assert_eq!(seed_recent_history(&oversized).len(), LIVE_RECENT_LIMIT);
+    }
+
+    #[test]
+    fn generation_changes_invalidate_previous_task_tokens() {
+        let generation = AtomicU64::new(7);
+        assert!(generation_matches(&generation, 7));
+        generation.fetch_add(1, Ordering::SeqCst);
+        assert!(!generation_matches(&generation, 7));
+        assert!(generation_matches(&generation, 8));
     }
 }

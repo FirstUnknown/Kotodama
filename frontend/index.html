@@ -715,30 +715,6 @@
       </div>
     </section>
 
-    <!-- Batch Replace Modal -->
-    <div class="modal hidden" id="batchReplaceModal" role="dialog" aria-modal="true" aria-label="Найти и заменить">
-      <div class="modal-card" style="width: 480px;">
-        <div class="modal-head">
-          <div class="editor-brand-pill" style="font-size: 11px;">FIND & REPLACE // 検索と置換</div>
-          <button type="button" class="modal-close" data-close aria-label="Закрыть">✕</button>
-        </div>
-        <h3 style="margin-top: 8px; margin-bottom: 14px;">Пакетная замена текста</h3>
-        <div class="col gap" style="margin-bottom: 16px;">
-          <label class="small muted">Найти текст:</label>
-          <input type="text" id="batchFindInput" placeholder="Что ищем..." style="background:#07090e; border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:8px 12px; color:#fff;" aria-label="Что найти">
-          <label class="small muted">Заменить на:</label>
-          <input type="text" id="batchReplaceInput" placeholder="На что заменить..." style="background:#07090e; border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:8px 12px; color:#fff;" aria-label="На что заменить">
-          <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:#cbd5e1; cursor:pointer;">
-            <input type="checkbox" id="batchMatchCase"> Учитывать регистр букв
-          </label>
-        </div>
-        <div class="row gap end">
-          <button type="button" class="btn ghost" data-close>Отмена</button>
-          <button type="button" class="btn primary" id="batchExecuteBtn">Заменить во всех строках</button>
-        </div>
-      </div>
-    </div>
-
     <!-- ============ процесс ============ -->
     <section class="page" id="page-run">
       <header class="page-head">
@@ -1433,6 +1409,30 @@
       </div>
     </section>
   </main>
+  </div>
+</div>
+
+<!-- Batch Replace Modal (must live outside .app: open modals make .app inert) -->
+<div class="modal hidden" id="batchReplaceModal" role="dialog" aria-modal="true" aria-label="Найти и заменить">
+  <div class="modal-card" style="width: 480px;">
+    <div class="modal-head">
+      <div class="editor-brand-pill" style="font-size: 11px;">FIND & REPLACE // 検索と置換</div>
+      <button type="button" class="modal-close" data-close aria-label="Закрыть">✕</button>
+    </div>
+    <h3 style="margin-top: 8px; margin-bottom: 14px;">Пакетная замена текста</h3>
+    <div class="col gap" style="margin-bottom: 16px;">
+      <label class="small muted">Найти текст:</label>
+      <input type="text" id="batchFindInput" placeholder="Что ищем..." style="background:#07090e; border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:8px 12px; color:#fff;" aria-label="Что найти">
+      <label class="small muted">Заменить на:</label>
+      <input type="text" id="batchReplaceInput" placeholder="На что заменить..." style="background:#07090e; border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:8px 12px; color:#fff;" aria-label="На что заменить">
+      <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:#cbd5e1; cursor:pointer;">
+        <input type="checkbox" id="batchMatchCase"> Учитывать регистр букв
+      </label>
+    </div>
+    <div class="row gap end">
+      <button type="button" class="btn ghost" data-close>Отмена</button>
+      <button type="button" class="btn primary" id="batchExecuteBtn">Заменить во всех строках</button>
+    </div>
   </div>
 </div>
 

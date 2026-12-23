@@ -9,7 +9,10 @@ use kotodama_core::{
     built_in_presets, detect_hardware, BackupManager, FontFixer, GlossaryManager, KotodamaPaths,
     LoreScanner, ProjectEntry, SaveSentinel, Settings, TranslationProject,
 };
-use kotodama_engines::{detect_game, extract_entries, inject_entries, types::is_meaningful_text, EngineKind};
+use kotodama_engines::{
+    detect_game, extract_entries, inject_entries, types::is_meaningful_text, DetectResult,
+    EngineKind, InjectionOutcome,
+};
 use kotodama_llm::{
     append_glossary_with_characters, build_translation_system_prompt, check_entry_qa,
     filter_relevant_glossary, has_unrestored_marker, is_untranslated_copy, normalize_gender_tag,
@@ -472,6 +475,10 @@ pub async fn resolve_llm_endpoint(state: &AppState, opts: &Value) -> Result<LlmE
             .unwrap_or("")
             .trim()
             .to_string();
+        crate::bridge::validate_cloud_endpoint_url(&base_url)
+            .map_err(anyhow::Error::msg)?;
+        crate::bridge::validate_saved_key_binding(&settings, prov, &base_url, &api_key)
+            .map_err(anyhow::Error::msg)?;
         if api_key.is_empty() {
             api_key = settings.cloud_keys.get(prov).cloned().unwrap_or_default();
         }
@@ -877,6 +884,354 @@ fn merge_extracted_entries(
     existing
 }
 
+/// Load `project.json` for a code path that is allowed to create/update a project.
+/// A missing file is the only case treated as "no project yet". If a file exists
+/// but cannot be read or parsed we copy it aside for recovery and return an error,
+/// so the caller never replaces lost translations with an empty project.
+fn load_project_for_update(proj_dir: &Path) -> Result<Option<TranslationProject>> {
+    let path = proj_dir.join("project.json");
+    match fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => bail!(
+            "Не удалось проверить project.json ({}): {e}. Проект не изменён.",
+            path.display()
+        ),
+    }
+    match TranslationProject::load(proj_dir) {
+        Ok(project) => Ok(Some(project)),
+        Err(e) => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let backup = proj_dir.join(format!("project.json.corrupt-{stamp}.bak"));
+            match fs::copy(&path, &backup) {
+                Ok(_) => bail!(
+                    "Файл project.json повреждён или не читается ({e}). Перезапись остановлена. \
+                     Исходный файл не изменён; его копия сохранена: {}",
+                    backup.display()
+                ),
+                Err(copy_err) => bail!(
+                    "Файл project.json повреждён или не читается ({e}). Перезапись остановлена, \
+                     исходный файл не изменён. Не удалось сохранить копию ({}): {copy_err}",
+                    backup.display()
+                ),
+            }
+        }
+    }
+}
+
+/// Load or create the working project for a translation run. A previous project
+/// is always used as the working base, including for `force_fresh`: force-fresh
+/// only changes which entries are queued for a fresh attempt, never discards the
+/// existing translations/status/glossary/genders before a replacement is accepted.
+fn prepare_project_for_run(
+    proj_dir: &Path,
+    game_path: &Path,
+    det: &DetectResult,
+    target_ids: Option<&std::collections::HashSet<String>>,
+    mode: &str,
+    force_fresh: bool,
+) -> Result<TranslationProject> {
+    let existing_project = load_project_for_update(proj_dir)?;
+    let mut project = if let Some(mut existing) = existing_project {
+        if force_fresh && !existing.entries.is_empty() {
+            // Keep the previous project exactly as the working base. Extracting
+            // or cleaning up here could drop entries before a replacement exists;
+            // force-fresh only means the selection step queues fresh attempts.
+        } else if target_ids.is_none()
+            && let Ok(fresh) = extract_entries(game_path, det.engine_id)
+            && !fresh.is_empty()
+        {
+            existing = merge_extracted_entries(existing, fresh);
+        } else {
+            // Fallback cleanup when re-extraction is unavailable.
+            existing.entries.retain(|e| {
+                is_meaningful_text(&e.source)
+                    && !matches!(
+                        e.speaker.as_deref(),
+                        Some(
+                            "voice"
+                                | "style_prefix"
+                                | "style_group"
+                                | "size_group"
+                                | "focus"
+                                | "group"
+                                | "id"
+                                | "variant"
+                                | "layout"
+                                | "scrollbars"
+                                | "play"
+                                | "queue"
+                                | "scene"
+                                | "show"
+                                | "sound"
+                                | "music"
+                                | "font"
+                        )
+                    )
+            });
+        }
+        existing
+    } else {
+        let extracted = extract_entries(game_path, det.engine_id)?;
+        TranslationProject {
+            game_dir: det.path.clone(),
+            game_name: det.name.clone(),
+            engine: det.engine.clone(),
+            mode: mode.to_string(),
+            entries: extracted
+                .into_iter()
+                .map(|e| ProjectEntry {
+                    id: e.id,
+                    source: e.source,
+                    translation: String::new(),
+                    speaker: e.speaker,
+                    kind: e.kind,
+                    scene: e.scene,
+                    status: "pending".into(),
+                    params_sig: String::new(),
+                })
+                .collect(),
+            forced_glossary: HashMap::new(),
+            character_genders: HashMap::new(),
+        }
+    };
+    project.mode = mode.to_string();
+    {
+        let mut all_pairs: Vec<(&str, &str)> = Vec::with_capacity(project.entries.len());
+        for e in &project.entries {
+            let spk = split_rpg_speaker_header(&e.source)
+                .map(|h| h.speaker.trim())
+                .or(e.speaker.as_deref())
+                .unwrap_or("");
+            all_pairs.push((spk, e.source.as_str()));
+        }
+        infer_and_seed_genders(&all_pairs, &mut project.character_genders);
+    }
+    project.save(proj_dir)?;
+    Ok(project)
+}
+
+/// Reconcile snapshots and fold an injection outcome into the backup manifest.
+/// Engines snapshot/journal before writing; this also recovers snapshots that an
+/// engine wrote but did not get to register, and refuses to register modified
+/// paths that have no snapshot (which would make the manifest un-restorable).
+fn absorb_injection_outcome(
+    proj_dir: &Path,
+    game_path: &Path,
+    outcome: &InjectionOutcome,
+) -> Result<()> {
+    BackupManager::reconcile_snapshots(proj_dir, game_path)?;
+    for rel in &outcome.files_added {
+        BackupManager::record_added_file(proj_dir, game_path, rel)?;
+    }
+    for abs_mod in &outcome.files_modified {
+        let rel = Path::new(abs_mod)
+            .strip_prefix(game_path)
+            .map_err(|_| anyhow::anyhow!("Изменённый файл вне папки игры: {abs_mod}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        BackupManager::record_modified_file(proj_dir, game_path, &rel)?;
+    }
+    Ok(())
+}
+
+fn reconstruct_with_speaker(
+    src: &str,
+    body_tr: &str,
+    speaker_map: &HashMap<String, String>,
+) -> String {
+    if let Some(hdr) = split_rpg_speaker_header(src)
+        && let Some(tr_spk) = speaker_map.get(hdr.speaker.trim())
+    {
+        return format!("{}{tr_spk}{}{body_tr}", hdr.open_tags, hdr.close_tags);
+    }
+    body_tr.to_string()
+}
+
+/// Apply only checked results. A missing, untranslated or QA-rejected result
+/// leaves the previous translation/status/signature untouched (and reports the
+/// entry as missed), so force_fresh never persists an empty translation on
+/// cancel/error. `allow_retry=false` accepts QA-flagged output for non-LLM paths.
+fn apply_checked_results(
+    project: &mut TranslationProject,
+    chunk: &[usize],
+    results: Vec<Option<String>>,
+    apply_glossary: &dyn Fn(&str) -> String,
+    speaker_map: &HashMap<String, String>,
+    target_sigs: &[String],
+    allow_retry: bool,
+    status_tag: &str,
+    tm_pending: &mut Vec<(String, String, String)>,
+    done_count: &mut usize,
+) -> (Vec<Value>, Vec<usize>) {
+    let mut stream_rows = Vec::new();
+    let mut missed = Vec::new();
+    for (local_i, &entry_idx) in chunk.iter().enumerate() {
+        let Some(raw_tr) = results.get(local_i).and_then(|o| o.as_deref()) else {
+            missed.push(entry_idx);
+            continue;
+        };
+        let full_raw = reconstruct_with_speaker(
+            &project.entries[entry_idx].source,
+            raw_tr,
+            speaker_map,
+        );
+        let tr = apply_glossary(&full_raw);
+        if is_untranslated_copy(&project.entries[entry_idx].source, &tr) {
+            missed.push(entry_idx);
+            continue;
+        }
+        let qa_ok = check_entry_qa(&project.entries[entry_idx].source, &tr).is_empty();
+        if allow_retry && !qa_ok {
+            missed.push(entry_idx);
+            continue;
+        }
+        project.entries[entry_idx].translation = tr.clone();
+        project.entries[entry_idx].status = status_tag.into();
+        if qa_ok {
+            project.entries[entry_idx].params_sig = target_sigs
+                .get(entry_idx)
+                .cloned()
+                .unwrap_or_default();
+            let entry_ref = &project.entries[entry_idx];
+            let (_, g_code) = resolve_entry_speaker_and_gender(
+                &entry_ref.source,
+                entry_ref.speaker.as_deref(),
+                &entry_ref.kind,
+                &project.character_genders,
+                speaker_map,
+            );
+            let tm_k = tm_cache_key_raw(&entry_ref.source, &entry_ref.kind, &g_code);
+            tm_pending.push((tm_k, entry_ref.source.clone(), tr.clone()));
+        } else {
+            // The old signature described the previous text; a newly accepted
+            // (even if QA-flagged) translation must not keep claiming it is current.
+            project.entries[entry_idx].params_sig.clear();
+        }
+        *done_count += 1;
+        stream_rows.push(json!({
+            "id": format!("#{}", entry_idx + 1),
+            "speaker": project.entries[entry_idx].speaker.clone().unwrap_or_else(|| "Диалог".into()),
+            "source": project.entries[entry_idx].source,
+            "translation": tr,
+            "status": if qa_ok { "Одобрено" } else { "Ошибка" }
+        }));
+    }
+    (stream_rows, missed)
+}
+
+#[derive(Default)]
+struct SelectionOutcome {
+    pending_indices: Vec<usize>,
+    done_count: usize,
+    memory_count: usize,
+    refresh_planned: usize,
+    cache_stream: Vec<Value>,
+}
+
+/// Decide which entries need a fresh attempt for this run. This is the real
+/// selection path used by `run_translation_inner` (factored out so tests can
+/// drive it without a Tauri AppHandle). It only reads/tags counters and TM cache
+/// hits; it never clears an entry's previous translation or params signature.
+fn select_entries_for_translation(
+    project: &mut TranslationProject,
+    force_fresh: bool,
+    refresh_mode: &str,
+    target_ids: Option<&std::collections::HashSet<String>>,
+    target_sigs: &[String],
+    tm_hits: &HashMap<String, String>,
+    apply_glossary: &dyn Fn(&str) -> String,
+) -> SelectionOutcome {
+    let mut out = SelectionOutcome::default();
+    let empty_rpg_for_tm = HashMap::new();
+    for (idx, entry) in project.entries.iter_mut().enumerate() {
+        if let Some(ids) = target_ids {
+            if !ids.contains(&entry.id) {
+                if !entry.translation.trim().is_empty() && entry.status != "pending" && entry.status != "failed" {
+                    out.done_count += 1;
+                }
+                continue;
+            }
+            // Targeted re-translation: queue a fresh attempt but leave the entry
+            // untouched until a checked replacement is accepted. A cancel/error
+            // therefore preserves its translation, manual status and signature.
+            out.pending_indices.push(idx);
+            continue;
+        }
+        if entry.status != "manual" && !entry.translation.trim().is_empty() && has_unrestored_marker(&entry.translation) {
+            let repaired = restore_tags(&entry.translation, &protect_tags(&entry.source));
+            if !has_unrestored_marker(&repaired) && check_entry_qa(&entry.source, &repaired).is_empty() {
+                entry.translation = apply_glossary(&repaired);
+            }
+        }
+        let poisoned = entry.status != "manual"
+            && !entry.translation.trim().is_empty()
+            && (is_untranslated_copy(&entry.source, &entry.translation)
+                || !check_entry_qa(&entry.source, &entry.translation).is_empty());
+        let needs_refresh = entry_needs_refresh(entry, refresh_mode, &target_sigs[idx]);
+        if !force_fresh
+            && !needs_refresh
+            && !poisoned
+            && !entry.translation.trim().is_empty()
+            && entry.status != "pending"
+            && entry.status != "failed"
+        {
+            out.done_count += 1;
+            continue;
+        }
+        let entry_tm_key = {
+            let (_, g) = resolve_entry_speaker_and_gender(
+                &entry.source,
+                entry.speaker.as_deref(),
+                &entry.kind,
+                &project.character_genders,
+                &empty_rpg_for_tm,
+            );
+            tm_cache_key_raw(&entry.source, &entry.kind, &g)
+        };
+        if !force_fresh
+            && !needs_refresh
+            && let Some(cached) = tm_hits.get(&entry_tm_key)
+        {
+            let repaired_cache = if has_unrestored_marker(cached) {
+                restore_tags(cached, &protect_tags(&entry.source))
+            } else {
+                cached.clone()
+            };
+            if !is_untranslated_copy(&entry.source, &repaired_cache)
+                && check_entry_qa(&entry.source, &repaired_cache).is_empty()
+            {
+                entry.translation = apply_glossary(&repaired_cache);
+                entry.status = "memory".into();
+                entry.params_sig = target_sigs[idx].clone();
+                out.done_count += 1;
+                out.memory_count += 1;
+                if out.cache_stream.len() < 40 {
+                    out.cache_stream.push(json!({
+                        "id": format!("#{}", idx + 1),
+                        "speaker": entry.speaker.clone().unwrap_or_else(|| "Диалог".into()),
+                        "source": entry.source,
+                        "translation": entry.translation,
+                        "status": "Кэш"
+                    }));
+                }
+                continue;
+            }
+        }
+        if !(force_fresh || poisoned) && needs_refresh {
+            out.refresh_planned += 1;
+        }
+        // Staged replacement: keep the previous translation, status and params
+        // signature until a checked new result is accepted. A cancel/failure
+        // below saves this old state, never an empty entry.
+        out.pending_indices.push(idx);
+    }
+    out
+}
+
 /// Extract text into project.json only: no translator, no game files are touched.
 pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Value> {
     let det = detect_game(Path::new(game_dir_str));
@@ -885,7 +1240,7 @@ pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Valu
     }
     let game_path = PathBuf::from(&det.path);
     let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game_path);
-    let existing = TranslationProject::load(&proj_dir).ok();
+    let existing = load_project_for_update(&proj_dir)?;
     let fresh = extract_entries(&game_path, det.engine_id)?;
     if fresh.is_empty() {
         bail!("В игре не найдено переводимых строк.");
@@ -973,12 +1328,29 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     let game_path = PathBuf::from(&det.path);
     let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game_path);
 
+    // Recover snapshots/legacy added entries left by a previous interrupted run
+    // before this run modifies more files.
+    BackupManager::reconcile_snapshots(&proj_dir, &game_path)?;
+
     emit(&app, json!({ "type": "stage", "id": "prepare", "title": "Резервная копия сохранений" }));
-    if backup_saves
-        && let Ok((cnt, _)) = SaveSentinel::backup_saves(&game_path)
-        && cnt > 0
-    {
-        emit(&app, json!({ "type": "log", "message": format!("SaveSentinel: сохранено файлов: {cnt}") }));
+    if backup_saves {
+        match SaveSentinel::backup_saves(&game_path) {
+            Ok((cnt, _)) if cnt > 0 => {
+                emit(&app, json!({ "type": "log", "message": format!("SaveSentinel: сохранено файлов: {cnt}") }));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("SaveSentinel backup failed: {e}");
+                emit(
+                    &app,
+                    json!({
+                        "type": "log",
+                        "level": "warning",
+                        "message": format!("Не удалось создать резервную копию сохранений игры: {e}")
+                    }),
+                );
+            }
+        }
     }
 
     let target_ids: Option<std::collections::HashSet<String>> = opts
@@ -992,78 +1364,14 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         .filter(|s: &std::collections::HashSet<String>| !s.is_empty());
 
     emit(&app, json!({ "type": "stage", "id": "extract", "title": "Извлечение текста игры" }));
-    let mut project = if !force_fresh && let Ok(mut existing) = TranslationProject::load(&proj_dir) {
-        if target_ids.is_none()
-            && let Ok(fresh) = extract_entries(&game_path, det.engine_id)
-            && !fresh.is_empty()
-        {
-            existing = merge_extracted_entries(existing, fresh);
-        } else {
-            // Fallback cleanup when re-extraction is unavailable
-            existing.entries.retain(|e| {
-                is_meaningful_text(&e.source)
-                    && !matches!(
-                        e.speaker.as_deref(),
-                        Some(
-                            "voice"
-                                | "style_prefix"
-                                | "style_group"
-                                | "size_group"
-                                | "focus"
-                                | "group"
-                                | "id"
-                                | "variant"
-                                | "layout"
-                                | "scrollbars"
-                                | "play"
-                                | "queue"
-                                | "scene"
-                                | "show"
-                                | "sound"
-                                | "music"
-                                | "font"
-                        )
-                    )
-            });
-        }
-        existing
-    } else {
-        let extracted = extract_entries(&game_path, det.engine_id)?;
-        TranslationProject {
-            game_dir: det.path.clone(),
-            game_name: det.name.clone(),
-            engine: det.engine.clone(),
-            mode: mode.clone(),
-            entries: extracted
-                .into_iter()
-                .map(|e| ProjectEntry {
-                    id: e.id,
-                    source: e.source,
-                    translation: String::new(),
-                    speaker: e.speaker,
-                    kind: e.kind,
-                    scene: e.scene,
-                    status: "pending".into(),
-                    params_sig: String::new(),
-                })
-                .collect(),
-            forced_glossary: HashMap::new(),
-            character_genders: HashMap::new(),
-        }
-    };
-    project.mode = mode.clone();
-    {
-        let mut all_pairs: Vec<(&str, &str)> = Vec::with_capacity(project.entries.len());
-        for e in &project.entries {
-            let spk = split_rpg_speaker_header(&e.source)
-                .map(|h| h.speaker.trim())
-                .or(e.speaker.as_deref())
-                .unwrap_or("");
-            all_pairs.push((spk, e.source.as_str()));
-        }
-        infer_and_seed_genders(&all_pairs, &mut project.character_genders);
-    }
-    project.save(&proj_dir)?;
+    let mut project = prepare_project_for_run(
+        &proj_dir,
+        &game_path,
+        &det,
+        target_ids.as_ref(),
+        &mode,
+        force_fresh,
+    )?;
 
     let total = project.entries.len();
     if total == 0 {
@@ -1120,95 +1428,27 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     let tm_hits: HashMap<String, String> = tm_hits_vec.into_iter().collect();
     drop(tm);
 
-    let mut done_count = 0usize;
-    let mut memory_count = 0usize;
-    let mut failed_count = 0usize;
-    let mut refresh_planned = 0usize;
-    let mut pending_indices = Vec::new();
-    let mut cache_stream = Vec::new();
-
     let apply_glossary = |raw: &str| -> String {
         apply_glossary_preserving_tags(raw, &compiled_glossary)
     };
-
-    for (idx, entry) in project.entries.iter_mut().enumerate() {
-        if let Some(ref ids) = target_ids {
-            if !ids.contains(&entry.id) {
-                if !entry.translation.trim().is_empty() && entry.status != "pending" && entry.status != "failed" {
-                    done_count += 1;
-                }
-                continue;
-            }
-            // Targeted re-translation: mark for a fresh attempt but keep the existing
-            // translation until a new valid result actually arrives (avoids losing it on cancel).
-            entry.status = "pending".into();
-            entry.params_sig.clear();
-            pending_indices.push(idx);
-            continue;
-        }
-        if entry.status != "manual" && !entry.translation.trim().is_empty() && has_unrestored_marker(&entry.translation) {
-            let repaired = restore_tags(&entry.translation, &protect_tags(&entry.source));
-            if !has_unrestored_marker(&repaired) && check_entry_qa(&entry.source, &repaired).is_empty() {
-                entry.translation = apply_glossary(&repaired);
-            }
-        }
-        let poisoned = entry.status != "manual"
-            && !entry.translation.trim().is_empty()
-            && (is_untranslated_copy(&entry.source, &entry.translation)
-                || !check_entry_qa(&entry.source, &entry.translation).is_empty());
-        let needs_refresh = entry_needs_refresh(entry, &refresh_mode, &target_sigs[idx]);
-        if !force_fresh && !needs_refresh && !poisoned && !entry.translation.trim().is_empty() && entry.status != "pending" && entry.status != "failed" {
-            done_count += 1;
-            continue;
-        }
-        let entry_tm_key = {
-            let (_, g) = resolve_entry_speaker_and_gender(
-                &entry.source,
-                entry.speaker.as_deref(),
-                &entry.kind,
-                &project.character_genders,
-                &empty_rpg_for_tm,
-            );
-            tm_cache_key_raw(&entry.source, &entry.kind, &g)
-        };
-        if !force_fresh
-            && !needs_refresh
-            && let Some(cached) = tm_hits.get(&entry_tm_key)
-        {
-            let repaired_cache = if has_unrestored_marker(cached) {
-                restore_tags(cached, &protect_tags(&entry.source))
-            } else {
-                cached.clone()
-            };
-            if !is_untranslated_copy(&entry.source, &repaired_cache)
-                && check_entry_qa(&entry.source, &repaired_cache).is_empty()
-            {
-                entry.translation = apply_glossary(&repaired_cache);
-                entry.status = "memory".into();
-                entry.params_sig = target_sigs[idx].clone();
-                done_count += 1;
-                memory_count += 1;
-                if cache_stream.len() < 40 {
-                    cache_stream.push(json!({
-                        "id": format!("#{}", idx + 1),
-                        "speaker": entry.speaker.clone().unwrap_or_else(|| "Диалог".into()),
-                        "source": entry.source,
-                        "translation": entry.translation,
-                        "status": "Кэш"
-                    }));
-                }
-                continue;
-            }
-        }
-        if force_fresh || poisoned {
-            entry.translation.clear();
-            entry.status = "pending".into();
-            entry.params_sig.clear();
-        } else if needs_refresh {
-            refresh_planned += 1;
-        }
-        pending_indices.push(idx);
-    }
+    let selection = select_entries_for_translation(
+        &mut project,
+        force_fresh,
+        &refresh_mode,
+        target_ids.as_ref(),
+        &target_sigs,
+        &tm_hits,
+        &apply_glossary,
+    );
+    let SelectionOutcome {
+        pending_indices,
+        done_count,
+        memory_count,
+        refresh_planned,
+        cache_stream,
+    } = selection;
+    let mut done_count = done_count;
+    let mut failed_count = 0usize;
 
     if refresh_planned > 0 {
         emit(
@@ -1343,87 +1583,6 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         src.to_string()
     }
 
-    fn reconstruct_with_speaker(
-        src: &str,
-        body_tr: &str,
-        speaker_map: &HashMap<String, String>,
-    ) -> String {
-        if let Some(hdr) = split_rpg_speaker_header(src)
-            && let Some(tr_spk) = speaker_map.get(hdr.speaker.trim())
-        {
-            return format!("{}{tr_spk}{}{body_tr}", hdr.open_tags, hdr.close_tags);
-        }
-        body_tr.to_string()
-    }
-
-    fn apply_checked_results(
-        project: &mut TranslationProject,
-        chunk: &[usize],
-        results: Vec<Option<String>>,
-        apply_glossary: &dyn Fn(&str) -> String,
-        speaker_map: &HashMap<String, String>,
-        target_sigs: &[String],
-        allow_retry: bool,
-        status_tag: &str,
-        tm_pending: &mut Vec<(String, String, String)>,
-        done_count: &mut usize,
-    ) -> (Vec<Value>, Vec<usize>) {
-        let mut stream_rows = Vec::new();
-        let mut missed = Vec::new();
-        for (local_i, &entry_idx) in chunk.iter().enumerate() {
-            let Some(raw_tr) = results.get(local_i).and_then(|o| o.as_deref()) else {
-                missed.push(entry_idx);
-                continue;
-            };
-            let full_raw = reconstruct_with_speaker(
-                &project.entries[entry_idx].source,
-                raw_tr,
-                speaker_map,
-            );
-            let tr = apply_glossary(&full_raw);
-            if is_untranslated_copy(&project.entries[entry_idx].source, &tr) {
-                missed.push(entry_idx);
-                continue;
-            }
-            let qa_ok = check_entry_qa(&project.entries[entry_idx].source, &tr).is_empty();
-            if allow_retry && !qa_ok {
-                missed.push(entry_idx);
-                continue;
-            }
-            project.entries[entry_idx].translation = tr.clone();
-            project.entries[entry_idx].status = status_tag.into();
-            if qa_ok {
-                project.entries[entry_idx].params_sig = target_sigs
-                    .get(entry_idx)
-                    .cloned()
-                    .unwrap_or_default();
-                let entry_ref = &project.entries[entry_idx];
-                let (_, g_code) = resolve_entry_speaker_and_gender(
-                    &entry_ref.source,
-                    entry_ref.speaker.as_deref(),
-                    &entry_ref.kind,
-                    &project.character_genders,
-                    speaker_map,
-                );
-                let tm_k = tm_cache_key_raw(&entry_ref.source, &entry_ref.kind, &g_code);
-                tm_pending.push((
-                    tm_k,
-                    entry_ref.source.clone(),
-                    tr.clone(),
-                ));
-            }
-            *done_count += 1;
-            stream_rows.push(json!({
-                "id": format!("#{}", entry_idx + 1),
-                "speaker": project.entries[entry_idx].speaker.clone().unwrap_or_else(|| "Диалог".into()),
-                "source": project.entries[entry_idx].source,
-                "translation": tr,
-                "status": if qa_ok { "Одобрено" } else { "Ошибка" }
-            }));
-        }
-        (stream_rows, missed)
-    }
-
     let mut tm_write = TranslationMemory::open(&state.paths.tm_db_path())?;
     let mut tm_pending: Vec<(String, String, String)> = Vec::new();
     let mut batches_since_save = 0usize;
@@ -1552,7 +1711,17 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                 if state.cancel_flag.load(Ordering::SeqCst) {
                     join_set.abort_all();
                     if !tm_pending.is_empty() {
-                        let _ = tm_write.put_many(&ns, &tm_pending);
+                        if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                            tracing::warn!("TM save failed: {e}");
+                            emit(
+                                &app,
+                                json!({
+                                    "type": "log",
+                                    "level": "warning",
+                                    "message": format!("Не удалось сохранить память переводов: {e}")
+                                }),
+                            );
+                        }
                         tm_pending.clear();
                     }
                     project.save(&proj_dir)?;
@@ -1627,11 +1796,21 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                 if !tm_pending.is_empty() {
                                     if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
                                         tracing::warn!("TM save failed: {e}");
+                                        emit(
+                                            &app,
+                                            json!({
+                                                "type": "log",
+                                                "level": "warning",
+                                                "message": format!("Не удалось сохранить память переводов: {e}")
+                                            }),
+                                        );
                                     }
                                     tm_pending.clear();
                                 }
                                 if let Err(e) = project.save(&proj_dir) {
-                                    tracing::warn!("project.save failed: {e}");
+                                    return Err(anyhow::anyhow!(
+                                        "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
+                                    ));
                                 }
                                 batches_since_save = 0;
                             }
@@ -1701,7 +1880,17 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             for (c_idx, chunk) in chunks.into_iter().enumerate() {
                 if state.cancel_flag.load(Ordering::SeqCst) {
                     if !tm_pending.is_empty() {
-                        let _ = tm_write.put_many(&ns, &tm_pending);
+                        if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                            tracing::warn!("TM save failed: {e}");
+                            emit(
+                                &app,
+                                json!({
+                                    "type": "log",
+                                    "level": "warning",
+                                    "message": format!("Не удалось сохранить память переводов: {e}")
+                                }),
+                            );
+                        }
                         tm_pending.clear();
                     }
                     project.save(&proj_dir)?;
@@ -1760,11 +1949,21 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                             if !tm_pending.is_empty() {
                                 if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
                                     tracing::warn!("TM save failed: {e}");
+                                    emit(
+                                        &app,
+                                        json!({
+                                            "type": "log",
+                                            "level": "warning",
+                                            "message": format!("Не удалось сохранить память переводов: {e}")
+                                        }),
+                                    );
                                 }
                                 tm_pending.clear();
                             }
                             if let Err(e) = project.save(&proj_dir) {
-                                tracing::warn!("project.save failed: {e}");
+                                return Err(anyhow::anyhow!(
+                                    "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
+                                ));
                             }
                             batches_since_save = 0;
                         }
@@ -1787,9 +1986,51 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             }
         }
     }
+    // Cancellation can arrive after the last batch/join but before injection.
+    // Never start writing into the game in that window; keep the accepted progress.
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        if !tm_pending.is_empty() {
+            if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                tracing::warn!("TM save failed: {e}");
+                emit(
+                    &app,
+                    json!({
+                        "type": "log",
+                        "level": "warning",
+                        "message": format!("Не удалось сохранить память переводов: {e}")
+                    }),
+                );
+            }
+            tm_pending.clear();
+        }
+        if let Err(e) = project.save(&proj_dir) {
+            return Err(anyhow::anyhow!(
+                "Отмена получена, но не удалось сохранить уже полученный перевод ({e}). Внедрение отменено."
+            ));
+        }
+        emit(
+            &app,
+            json!({
+                "type": "run_finished",
+                "success": false,
+                "cancelled": true,
+                "injected": false,
+                "stats": { "total": total, "translated": done_count, "memory": memory_count, "failed": failed_count }
+            }),
+        );
+        return Ok(());
+    }
     if !tm_pending.is_empty() {
         if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
             tracing::warn!("TM save failed: {e}");
+            emit(
+                &app,
+                json!({
+                    "type": "log",
+                    "level": "warning",
+                    "message": format!("Не удалось сохранить память переводов: {e}")
+                }),
+            );
         }
     }
     if let Err(e) = project.save(&proj_dir) {
@@ -1808,46 +2049,87 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         }
     }
     let backup_root = BackupManager::backup_root(&proj_dir);
-    let outcome = inject_entries(
+    let outcome = match inject_entries(
         &game_path,
         det.engine_id,
         &id_to_tr,
         &pairs,
         Some(&backup_root),
         Some(&state.paths.resources_dir),
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // Unity/Ren'Py journal each file before writing; other engines only
+            // write snapshots. Fold any such snapshots into the manifest so a
+            // partial run is still restorable.
+            if let Err(re) = BackupManager::reconcile_snapshots(&proj_dir, &game_path) {
+                return Err(anyhow::anyhow!(
+                    "Внедрение перевода не удалось: {e}. Дополнительно не удалось зафиксировать \
+                     снимки в манифесте бэкапа ({re}); снимки сохранены в backup/files, но \
+                     восстановление может быть неполным."
+                ));
+            }
+            return Err(e);
+        }
+    };
     let mut post_warnings: Vec<String> = outcome.warnings.clone();
     let mut manifest_ok = true;
-    for rel in &outcome.files_added {
-        if let Err(e) = BackupManager::record_added_file(&proj_dir, &game_path, rel) {
-            tracing::warn!("record_added_file({rel}) failed: {e}");
-            manifest_ok = false;
-            post_warnings.push(format!("Не удалось записать в манифест добавленный файл {rel}: {e}"));
-        }
-    }
-    for abs_mod in &outcome.files_modified {
-        if let Ok(rel) = Path::new(abs_mod).strip_prefix(&game_path) {
-            let mut m = BackupManager::load_manifest(&proj_dir, &game_path);
-            let s = rel.to_string_lossy().replace('\\', "/");
-            if !m.modified_files.contains(&s) {
-                m.modified_files.push(s);
-                if let Err(e) = BackupManager::save_manifest(&proj_dir, &m) {
-                    tracing::warn!("save_manifest failed: {e}");
-                    manifest_ok = false;
-                    post_warnings.push(format!("Не удалось обновить манифест бэкапа: {e}"));
-                }
-            }
-        }
+    if let Err(e) = absorb_injection_outcome(&proj_dir, &game_path, &outcome) {
+        tracing::warn!("Backup manifest update failed: {e}");
+        manifest_ok = false;
+        post_warnings.push(format!("Манифест бэкапа может быть неполным: {e}"));
+        emit(
+            &app,
+            json!({ "type": "log", "level": "warning", "message": format!("Не удалось обновить манифест бэкапа: {e}") }),
+        );
     }
     if !manifest_ok {
         tracing::warn!("Backup manifest is incomplete; restore may not cover every file.");
+    }
+
+    // Injection itself is synchronous and cannot be safely interrupted. Check
+    // cancellation again before the optional font/URM stages and report honestly
+    // that the translation was already injected.
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        emit(
+            &app,
+            json!({
+                "type": "run_finished",
+                "success": false,
+                "cancelled": true,
+                "injected": true,
+                "warnings": post_warnings,
+                "font_ok": false,
+                "message": "Отменено после внедрения перевода: шрифты и URM не применялись.",
+                "stats": { "total": total, "translated": done_count, "memory": memory_count, "failed": failed_count }
+            }),
+        );
+        return Ok(());
     }
 
     emit(&app, json!({ "type": "stage", "id": "font", "title": "Шрифты" }));
     let mut font_ok = true;
     if auto_font {
         match FontFixer::fix_with_project(&game_path, &state.paths.resources_dir, Some(&proj_dir)) {
-            Ok(_) => {}
+            Ok(outcome) => {
+                let font_outcome = InjectionOutcome {
+                    files_modified: outcome
+                        .modified_files
+                        .iter()
+                        .map(|rel| game_path.join(rel).display().to_string())
+                        .collect(),
+                    files_added: outcome.added_files.clone(),
+                    warnings: Vec::new(),
+                };
+                if let Err(e) = absorb_injection_outcome(&proj_dir, &game_path, &font_outcome) {
+                    font_ok = false;
+                    post_warnings.push(format!("Манифест шрифтов неполный: {e}"));
+                    emit(
+                        &app,
+                        json!({ "type": "log", "level": "warning", "message": format!("Не удалось зафиксировать шрифты в манифесте бэкапа: {e}") }),
+                    );
+                }
+            }
             Err(e) => {
                 font_ok = false;
                 post_warnings.push(format!("Не удалось применить шрифт: {e}"));
@@ -1855,19 +2137,37 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             }
         }
     }
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        emit(
+            &app,
+            json!({
+                "type": "run_finished",
+                "success": false,
+                "cancelled": true,
+                "injected": true,
+                "warnings": post_warnings,
+                "font_ok": font_ok,
+                "message": "Отменено после внедрения перевода и шрифтов: URM не устанавливался.",
+                "stats": { "total": total, "translated": done_count, "memory": memory_count, "failed": failed_count }
+            }),
+        );
+        return Ok(());
+    }
     if install_urm && det.engine_id == EngineKind::RenPy {
         let urm_src = state.paths.tools_dir.join("urm").join("0x52_URM.rpa");
         let urm_dst = game_path.join("game").join("0x52_URM.rpa");
         if urm_src.is_file() && !urm_dst.exists() {
-            match fs::copy(&urm_src, &urm_dst) {
-                Ok(_) => {
-                    if let Err(e) = BackupManager::record_added_file(&proj_dir, &game_path, "game/0x52_URM.rpa") {
-                        tracing::warn!("record_added_file(URM) failed: {e}");
+            // Write-ahead: record the new path before copying the file.
+            if let Err(e) = BackupManager::record_added_file(&proj_dir, &game_path, "game/0x52_URM.rpa") {
+                tracing::warn!("record_added_file(URM) failed: {e}");
+                post_warnings.push(format!("Не удалось зафиксировать 0x52_URM.rpa в манифесте; установка отменена: {e}"));
+            } else {
+                match fs::copy(&urm_src, &urm_dst) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        post_warnings.push(format!("Не удалось установить 0x52_URM.rpa: {e}"));
+                        emit(&app, json!({ "type": "log", "level": "warning", "message": format!("URM не установлен: {e}") }));
                     }
-                }
-                Err(e) => {
-                    post_warnings.push(format!("Не удалось установить 0x52_URM.rpa: {e}"));
-                    emit(&app, json!({ "type": "log", "level": "warning", "message": format!("URM не установлен: {e}") }));
                 }
             }
         }
@@ -2002,8 +2302,16 @@ pub fn restore_game_full(state: &AppState, game_path_str: &str) -> Result<Value>
     let mut removed = 0usize;
 
     if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &root.display().to_string()) {
-        // Run FontFixer::restore first so `.kotodama_bak` files don't resurrect files removed below
-        let fr = FontFixer::restore(&root)?;
+        // Recover snapshots from a crashed run and migrate legacy added+snapshot
+        // entries before validating or touching any game file.
+        BackupManager::reconcile_snapshots(&proj_dir, &root)?;
+        // Validate the manifest and all of its snapshots BEFORE any cleanup. Font
+        // restore can delete files; a broken/unreadable manifest must not leave the
+        // game half-restored.
+        BackupManager::validate_for_restore(&proj_dir, &root)?;
+        // Project-aware cleanup: modified files are restored from snapshots by
+        // BackupManager below; only proven added files are removed here.
+        let fr = FontFixer::restore_with_project(&root, &proj_dir)?;
         removed += fr.len();
         let (r, rem) = BackupManager::restore_game(&proj_dir, &root)?;
         restored += r;
@@ -2121,8 +2429,18 @@ pub fn studio_export_project_csv(state: &AppState, path: &str) -> Value {
     })
 }
 
+/// The CSV exporter flattens `\r`, `\n` and `\t` to a space. Apply the same
+/// normalization when comparing a CSV Source field with a project entry.
+fn normalize_csv_source(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .collect()
+}
+
 /// Import a CSV file in the same format as `format_project_csv` produced by `studio_export_project_csv`.
-/// Rows are matched by entry ID (`#1`, `#2`, ...) or by source text.
+/// Rows are matched by entry ID (`#1`, `#2`, ...) or by source text. A positional
+/// ID is only trusted when the row's Source matches that entry's source; otherwise
+/// the translation is applied to a source-matched entry when possible, or rejected.
 pub fn studio_import_project_csv(state: &AppState, project_path: &str, csv_path: &str) -> Value {
     let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, project_path) else {
         return json!({ "ok": false, "error": "Проект перевода не найден. Сначала создайте или откройте проект." });
@@ -2143,15 +2461,21 @@ pub fn studio_import_project_csv(state: &AppState, project_path: &str, csv_path:
     if header.split(',').map(|s| s.trim()).ne(["ID", "Speaker", "Source", "Translation", "Status"]) {
         return json!({ "ok": false, "error": "Неверный формат CSV: ожидался заголовок ID,Speaker,Source,Translation,Status." });
     }
-    // Match project entries by exported positional ID ("#1", "#2", ...) and by source text.
-    let mut by_pos: HashMap<usize, usize> = HashMap::new();
-    let mut by_source: HashMap<String, usize> = HashMap::new();
+    // Match by normalized Source plus the CSV Speaker column (compared with the
+    // same default-speaker labels the exporter writes). Positional "#N" IDs are
+    // not trusted: after a re-scan/reorder they can point at a different entry.
+    // A source with multiple candidates is ambiguous and must never be overwritten.
+    let mut by_source: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, e) in proj.entries.iter().enumerate() {
-        by_pos.insert(idx + 1, idx);
-        by_source.entry(e.source.clone()).or_insert(idx);
+        by_source
+            .entry(normalize_csv_source(&e.source))
+            .or_default()
+            .push(idx);
     }
     let mut updated = 0usize;
     let mut missing: Vec<String> = Vec::new();
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
     for line in rows_iter {
         if line.trim().is_empty() {
             continue;
@@ -2162,29 +2486,40 @@ pub fn studio_import_project_csv(state: &AppState, project_path: &str, csv_path:
             return json!({ "ok": false, "error": format!("Некорректная строка CSV (ожидалось 5 полей): {line}") });
         }
         let id_raw = cols[0].trim().to_string();
+        let speaker_raw = cols[1].trim().to_string();
         let source = cols[2].clone();
         let translation = cols[3].clone();
-        let pos = id_raw
-            .trim_start_matches('#')
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| by_pos.get(&n).copied());
-        if let Some(idx) = pos {
+        let source_norm = normalize_csv_source(&source);
+        let candidates = by_source.get(&source_norm).cloned().unwrap_or_default();
+        let speaker_matches: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                normalize_csv_source(&default_entry_speaker(&proj.entries[idx])).trim() == speaker_raw
+            })
+            .collect();
+        let target = if speaker_matches.len() == 1 {
+            Some(speaker_matches[0])
+        } else {
+            None
+        };
+        if let Some(idx) = target {
             let e = &mut proj.entries[idx];
-            if !translation.trim().is_empty() || !e.translation.trim().is_empty() {
-                e.translation = translation.clone();
-                if !translation.trim().is_empty() {
-                    e.status = "manual".into();
-                }
-                updated += 1;
-            }
-        } else if let Some(idx) = by_source.get(&source) {
-            let e = &mut proj.entries[*idx];
             if !translation.trim().is_empty() {
                 e.translation = translation.clone();
                 e.status = "manual".into();
                 updated += 1;
+            } else if !e.translation.trim().is_empty() {
+                // Allow clearing a translation with an exported empty cell.
+                e.translation.clear();
+                updated += 1;
             }
+        } else if speaker_matches.len() > 1 {
+            // Same Source and Speaker: the CSV has no kind/scene key to tell the
+            // candidates apart. Reject instead of guessing (and never clear text).
+            ambiguous.push(id_raw.clone());
+        } else if !candidates.is_empty() {
+            mismatched.push(id_raw.clone());
         } else {
             missing.push(id_raw.clone());
         }
@@ -2197,9 +2532,19 @@ pub fn studio_import_project_csv(state: &AppState, project_path: &str, csv_path:
     json!({
         "ok": true,
         "updated": updated,
-        "total": missing.len() + updated,
+        "total": missing.len() + mismatched.len() + ambiguous.len() + updated,
         "missing": missing,
-        "message": format!("Импортировано строк: {updated}")
+        "mismatched": mismatched,
+        "ambiguous": ambiguous,
+        "message": if mismatched.is_empty() && ambiguous.is_empty() {
+            format!("Импортировано строк: {updated}")
+        } else {
+            format!(
+                "Импортировано строк: {updated}. Отклонено по несовпадению Source+Speaker: {}; неоднозначных (одинаковые Source+Speaker): {}. Неоднозначные строки не перезаписаны.",
+                mismatched.len(),
+                ambiguous.len()
+            )
+        }
     })
 }
 
@@ -2427,31 +2772,27 @@ pub fn reinject_project(state: &AppState, proj_dir: &Path, proj: &TranslationPro
         }
     }
     let backup_root = BackupManager::backup_root(proj_dir);
-    let outcome = inject_entries(
+    BackupManager::reconcile_snapshots(proj_dir, game_path)?;
+    let outcome = match inject_entries(
         game_path,
         det.engine_id,
         &id_to_tr,
         &pairs,
         Some(&backup_root),
         Some(&state.paths.resources_dir),
-    )?;
-    for rel in &outcome.files_added {
-        if let Err(e) = BackupManager::record_added_file(proj_dir, game_path, rel) {
-            tracing::warn!("record_added_file({rel}) failed: {e}");
-        }
-    }
-    for abs_mod in &outcome.files_modified {
-        if let Ok(rel) = Path::new(abs_mod).strip_prefix(game_path) {
-            let mut m = BackupManager::load_manifest(proj_dir, game_path);
-            let s = rel.to_string_lossy().replace('\\', "/");
-            if !m.modified_files.contains(&s) {
-                m.modified_files.push(s);
-                if let Err(e) = BackupManager::save_manifest(proj_dir, &m) {
-                    tracing::warn!("save_manifest failed: {e}");
-                }
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            if let Err(re) = BackupManager::reconcile_snapshots(proj_dir, game_path) {
+                bail!(
+                    "Повторное внедрение перевода не удалось: {e}. Дополнительно не удалось \
+                     зафиксировать снимки в манифесте бэкапа ({re}); снимки сохранены в backup/files."
+                );
             }
+            return Err(e);
         }
-    }
+    };
+    absorb_injection_outcome(proj_dir, game_path, &outcome)?;
     Ok(())
 }
 
@@ -2802,6 +3143,30 @@ pub fn studio_save_characters_and_glossary(state: &AppState, path: &str, args: &
 mod tests {
     use super::*;
 
+    fn test_state(base: &Path) -> AppState {
+        let paths = KotodamaPaths {
+            app_root: base.to_path_buf(),
+            data_dir: base.to_path_buf(),
+            cache_dir: base.join("cache"),
+            logs_dir: base.join("logs"),
+            models_dir: base.join("models"),
+            patches_dir: base.join("patches"),
+            projects_dir: base.join("projects"),
+            tools_dir: base.join("tools"),
+            resources_dir: base.join("resources"),
+        };
+        AppState {
+            paths,
+            settings: std::sync::Mutex::new(Settings::default()),
+            active_styles: std::sync::Mutex::new(Vec::new()),
+            bypass_tm_read: std::sync::Mutex::new(false),
+            llm_client: crate::LlmClient::new(),
+            llama_server: Arc::new(tokio::sync::Mutex::new(None)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            live_overlay: Arc::new(crate::LiveOverlayController::new()),
+        }
+    }
+
     #[test]
     fn context_gender_tm_and_prev_scene_work_cleanly() {
         // 1. TM cache keys split 1st-person gendered lines while keeping neutral/UI shared
@@ -3008,6 +3373,225 @@ mod tests {
     }
 
     #[test]
+    fn csv_import_checks_source_for_positional_ids_and_reports_mismatches() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_csv_source_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game = base.join("DemoGame");
+        fs::create_dir_all(&game).unwrap();
+        let state = test_state(&base);
+        let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game);
+        TranslationProject {
+            game_dir: game.display().to_string(),
+            game_name: "DemoGame".into(),
+            engine: "Test".into(),
+            mode: "local".into(),
+            entries: vec![
+                ProjectEntry {
+                    id: "a".into(),
+                    source: "Hello".into(),
+                    translation: String::new(),
+                    speaker: Some("Bob".into()),
+                    kind: "dialogue".into(),
+                    scene: "a.rpy".into(),
+                    status: "pending".into(),
+                    params_sig: String::new(),
+                },
+                ProjectEntry {
+                    id: "b".into(),
+                    source: "World".into(),
+                    translation: String::new(),
+                    speaker: Some("Bob".into()),
+                    kind: "dialogue".into(),
+                    scene: "b.rpy".into(),
+                    status: "pending".into(),
+                    params_sig: String::new(),
+                },
+                ProjectEntry {
+                    id: "c".into(),
+                    source: "Multi\nLine".into(),
+                    translation: String::new(),
+                    speaker: Some("Bob".into()),
+                    kind: "dialogue".into(),
+                    scene: "c.rpy".into(),
+                    status: "pending".into(),
+                    params_sig: String::new(),
+                },
+            ],
+            forced_glossary: HashMap::new(),
+            character_genders: HashMap::new(),
+        }
+        .save(&proj_dir)
+        .unwrap();
+        let game_path = game.display().to_string();
+        let header = "ID,Speaker,Source,Translation,Status\r\n";
+
+        // Stale positional ID: #1 points at "Hello" now, but the CSV row came from
+        // a different source text and no entry matches it. Must be rejected.
+        let stale = base.join("stale.csv");
+        fs::write(
+            &stale,
+            format!(
+                "{header}#1,Bob,Unrelated old line,Old translation,manual\r\n#1,WrongSpeaker,Hello,Old translation,manual\r\n"
+            ),
+        )
+        .unwrap();
+        let res = studio_import_project_csv(&state, &game_path, &stale.display().to_string());
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["updated"], 0);
+        assert_eq!(res["missing"].as_array().unwrap().len(), 1);
+        assert_eq!(res["mismatched"].as_array().unwrap().len(), 1);
+        let saved = TranslationProject::load(&proj_dir).unwrap();
+        assert!(saved.entries.iter().all(|e| e.translation.is_empty()));
+
+        // A shifted positional ID with a matching source is applied by source,
+        // never to the wrong positional entry.
+        let shifted = base.join("shifted.csv");
+        fs::write(
+            &shifted,
+            format!("{header}#1,Bob,World,Mir,manual\r\n"),
+        )
+        .unwrap();
+        let res = studio_import_project_csv(&state, &game_path, &shifted.display().to_string());
+        assert_eq!(res["updated"], 1);
+        let saved = TranslationProject::load(&proj_dir).unwrap();
+        assert_eq!(saved.entries[0].translation, "");
+        assert_eq!(saved.entries[1].translation, "Mir");
+        assert_eq!(saved.entries[1].status, "manual");
+
+        // Normal legitimate export rows still work; a source with a newline is
+        // exported as spaces, so the importer normalizes the same way.
+        let legit = base.join("legit.csv");
+        fs::write(
+            &legit,
+            format!(
+                "{header}#1,Bob,Hello,Privet,manual\r\n#2,Bob,World,New world,manual\r\n#3,Bob,Multi Line,New line,manual\r\n"
+            ),
+        )
+        .unwrap();
+        let res = studio_import_project_csv(&state, &game_path, &legit.display().to_string());
+        assert_eq!(res["updated"], 3);
+        assert!(res["mismatched"].as_array().unwrap().is_empty());
+        let saved = TranslationProject::load(&proj_dir).unwrap();
+        assert_eq!(saved.entries[0].translation, "Privet");
+        assert_eq!(saved.entries[1].translation, "New world");
+        assert_eq!(saved.entries[2].translation, "New line");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn csv_import_rejects_ambiguous_duplicate_source_speaker_rows_without_clearing() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_csv_ambiguous_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game = base.join("DemoGame");
+        fs::create_dir_all(&game).unwrap();
+        let state = test_state(&base);
+        let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game);
+        TranslationProject {
+            game_dir: game.display().to_string(),
+            game_name: "DemoGame".into(),
+            engine: "Test".into(),
+            mode: "local".into(),
+            entries: vec![
+                ProjectEntry {
+                    id: "1".into(),
+                    source: "Hello".into(),
+                    translation: "Old one".into(),
+                    speaker: Some("Alice".into()),
+                    kind: "dialogue".into(),
+                    scene: "a.rpy".into(),
+                    status: "manual".into(),
+                    params_sig: "sig-a".into(),
+                },
+                ProjectEntry {
+                    id: "2".into(),
+                    source: "Hello".into(),
+                    translation: "Old two".into(),
+                    speaker: Some("Alice".into()),
+                    kind: "dialogue".into(),
+                    scene: "b.rpy".into(),
+                    status: "manual".into(),
+                    params_sig: "sig-b".into(),
+                },
+                ProjectEntry {
+                    id: "3".into(),
+                    source: "Hello".into(),
+                    translation: "Old three".into(),
+                    speaker: Some("Bob".into()),
+                    kind: "dialogue".into(),
+                    scene: "c.rpy".into(),
+                    status: "manual".into(),
+                    params_sig: "sig-c".into(),
+                },
+            ],
+            forced_glossary: HashMap::new(),
+            character_genders: HashMap::new(),
+        }
+        .save(&proj_dir)
+        .unwrap();
+        let game_path = game.display().to_string();
+        let header = "ID,Speaker,Source,Translation,Status\r\n";
+
+        // Two entries share Source+Speaker. Even positional IDs must not be used
+        // to guess; an exported empty cell must not clear either translation.
+        let ambiguous_csv = base.join("ambiguous.csv");
+        fs::write(
+            &ambiguous_csv,
+            format!(
+                "{header}#1,Alice,Hello,,manual\r\n#2,Alice,Hello,New text,manual\r\n"
+            ),
+        )
+        .unwrap();
+        let res = studio_import_project_csv(
+            &state,
+            &game_path,
+            &ambiguous_csv.display().to_string(),
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["updated"], 0);
+        assert_eq!(res["ambiguous"].as_array().unwrap().len(), 2);
+        let saved = TranslationProject::load(&proj_dir).unwrap();
+        assert_eq!(saved.entries[0].translation, "Old one");
+        assert_eq!(saved.entries[1].translation, "Old two");
+
+        // A different Speaker resolves the pair uniquely; the Alice row stays
+        // ambiguous and is still rejected, so no wrong entry is overwritten.
+        let resolved_csv = base.join("resolved.csv");
+        fs::write(
+            &resolved_csv,
+            format!(
+                "{header}#3,Bob,Hello,Privet Bob,manual\r\n#3,Alice,Hello,Privet Alice,manual\r\n"
+            ),
+        )
+        .unwrap();
+        let res = studio_import_project_csv(
+            &state,
+            &game_path,
+            &resolved_csv.display().to_string(),
+        );
+        assert_eq!(res["updated"], 1);
+        assert_eq!(res["ambiguous"].as_array().unwrap().len(), 1);
+        let saved = TranslationProject::load(&proj_dir).unwrap();
+        assert_eq!(saved.entries[0].translation, "Old one");
+        assert_eq!(saved.entries[1].translation, "Old two");
+        assert_eq!(saved.entries[2].translation, "Privet Bob");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn same_source_different_speaker_or_scene_does_not_share_translation() {
         // Simulates the merge key used in run_translation_inner: identical source lines
         // with different speaker/kind/scene must keep their own translations.
@@ -3195,5 +3779,275 @@ mod tests {
         assert_eq!(merged.entries[1].source, "New bubble");
         assert!(merged.entries[1].translation.is_empty());
         assert_eq!(merged.entries[1].status, "pending");
+    }
+
+    #[test]
+    fn force_fresh_production_prepare_and_selection_preserve_old_project_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_force_fresh_integration_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game = base.join("DemoGame");
+        let data = game.join("www").join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("System.json"), json!({"gameTitle": "Demo", "terms": {}}).to_string()).unwrap();
+        fs::write(data.join("CommonEvents.json"), "[]").unwrap();
+        let map = json!({"displayName": "", "events": [{"pages": [{"list": [
+            {"code": 356, "indent": 0, "parameters": ["GabText Hello bubble"]}
+        ]}]}]});
+        fs::write(data.join("Map001.json"), map.to_string()).unwrap();
+        let state = test_state(&base);
+        let game_path_str = game.display().to_string();
+        let det = kotodama_engines::detect_game(std::path::Path::new(&game_path_str));
+        assert!(det.ok);
+        let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game);
+
+        // Real production preparation creates the project from the real extraction path.
+        let mut first =
+            prepare_project_for_run(&proj_dir, &game, &det, None, "local", false).unwrap();
+        assert!(!first.entries.is_empty());
+        for (i, e) in first.entries.iter_mut().enumerate() {
+            e.translation = format!("OLD TRANSLATION {i}");
+            e.status = "manual".into();
+            e.params_sig = format!("old-sig-{i}");
+        }
+        first.forced_glossary.insert("Campus".into(), "Кампус".into());
+        first.character_genders.insert("Alice".into(), "f".into());
+        first.save(&proj_dir).unwrap();
+        let before = TranslationProject::load(&proj_dir).unwrap();
+
+        // The run's real prepare path with force_fresh=true must use the existing
+        // project as its working base, not build a blank project.
+        let mut project =
+            prepare_project_for_run(&proj_dir, &game, &det, None, "local", true).unwrap();
+        assert_eq!(project.entries.len(), before.entries.len());
+        for old in &before.entries {
+            let e = project
+                .entries
+                .iter()
+                .find(|e| e.id == old.id)
+                .unwrap_or_else(|| panic!("entry {} disappeared after force_fresh prepare", old.id));
+            assert_eq!(e.translation, old.translation);
+            assert_eq!(e.status, old.status);
+            assert_eq!(e.params_sig, old.params_sig);
+        }
+        assert_eq!(project.forced_glossary, before.forced_glossary);
+        assert_eq!(project.character_genders.get("Alice").map(String::as_str), Some("f"));
+        // prepare_project_for_run already saved the working base: disk must be intact.
+        let disk_after_prepare = TranslationProject::load(&proj_dir).unwrap();
+        assert_eq!(disk_after_prepare.entries.len(), before.entries.len());
+        assert!(disk_after_prepare.entries.iter().all(|e| !e.translation.is_empty()));
+        assert_eq!(disk_after_prepare.forced_glossary, before.forced_glossary);
+
+        // Real selection path used by run_translation_inner with force_fresh.
+        let sigs = vec!["new-sig".to_string(); project.entries.len()];
+        let identity = |s: &str| s.to_string();
+        let selection = select_entries_for_translation(
+            &mut project,
+            true,
+            "",
+            None,
+            &sigs,
+            &HashMap::new(),
+            &identity,
+        );
+        assert_eq!(selection.pending_indices.len(), project.entries.len());
+        assert_eq!(selection.done_count, 0);
+        for old in &before.entries {
+            let e = project.entries.iter().find(|e| e.id == old.id).unwrap();
+            assert_eq!(e.translation, old.translation, "selection must not clear old text");
+        }
+
+        // Failing translator: every queued result is None. apply_checked_results is
+        // the same acceptance function used by run_translation_inner.
+        let queued = selection.pending_indices.clone();
+        let mut done = selection.done_count;
+        let mut tm_pending = Vec::new();
+        let (_, missed) = apply_checked_results(
+            &mut project,
+            &queued,
+            vec![None; queued.len()],
+            &identity,
+            &HashMap::new(),
+            &sigs,
+            true,
+            "ai",
+            &mut tm_pending,
+            &mut done,
+        );
+        assert_eq!(missed, queued);
+        assert_eq!(done, 0);
+        assert!(tm_pending.is_empty());
+
+        // Cancel/error save path: persist the working project exactly as the run does.
+        project.save(&proj_dir).unwrap();
+        let saved = TranslationProject::load(&proj_dir).unwrap();
+        assert_eq!(saved.entries.len(), before.entries.len());
+        for old in &before.entries {
+            let e = saved.entries.iter().find(|e| e.id == old.id).unwrap();
+            assert_eq!(e.translation, old.translation, "old translation must survive a failed force_fresh run");
+            assert_eq!(e.status, old.status);
+            assert_eq!(e.params_sig, old.params_sig);
+        }
+        assert_eq!(saved.forced_glossary, before.forced_glossary);
+        assert_eq!(saved.character_genders.get("Alice").map(String::as_str), Some("f"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn absorb_outcome_accepts_added_without_snapshot_reported_as_modified() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_absorb_added_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game = base.join("game");
+        let proj = base.join("project");
+        let rel = "game/zz_kotodama.rpy";
+        fs::create_dir_all(game.join("game")).unwrap();
+        fs::write(game.join(rel), "# generated hook").unwrap();
+        // First run recorded this Kotodama-created hook as added (no snapshot).
+        BackupManager::record_added_file(&proj, &game, rel).unwrap();
+        // On a repeat run the engine sees the file exists and reports it as modified.
+        let outcome = InjectionOutcome {
+            files_modified: vec![game.join(rel).display().to_string()],
+            files_added: vec![],
+            warnings: vec![],
+        };
+        absorb_injection_outcome(&proj, &game, &outcome)
+            .expect("added-without-snapshot must not be treated as manifest-incomplete");
+        let manifest = BackupManager::try_load_manifest(&proj, &game).unwrap();
+        assert!(manifest.added_files.contains(&rel.to_string()));
+        assert!(!manifest.modified_files.contains(&rel.to_string()));
+        assert!(!proj.join("backup").join("files").join(rel).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupted_project_json_is_backed_up_not_treated_as_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_corrupt_project_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("project");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let path = proj_dir.join("project.json");
+        let corrupt = "{\"entries\": [{\"source\": \"Hello\"";
+        fs::write(&path, corrupt).unwrap();
+
+        let err = load_project_for_update(&proj_dir).unwrap_err().to_string();
+        assert!(err.contains("project.json"), "error must surface the damaged project: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt, "the existing file must not be overwritten");
+        let backups: Vec<_> = fs::read_dir(&proj_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("project.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "a recovery copy must be created");
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), corrupt);
+
+        // A genuinely missing project is still allowed (first run).
+        let missing = load_project_for_update(&base.join("not_created_yet")).unwrap();
+        assert!(missing.is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_force_fresh_result_keeps_previous_translation_until_accepted() {
+        let mut project = TranslationProject {
+            game_dir: "C:/Games/Demo".into(),
+            game_name: "Demo".into(),
+            engine: "Test".into(),
+            mode: "local".into(),
+            entries: vec![ProjectEntry {
+                id: "1".into(),
+                source: "Hello".into(),
+                translation: "Privet".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "a.rpy".into(),
+                status: "ai".into(),
+                params_sig: "sig-old".into(),
+            }],
+            forced_glossary: HashMap::new(),
+            character_genders: HashMap::new(),
+        };
+        let identity = |s: &str| s.to_string();
+        let sigs = vec!["sig-new".to_string()];
+        let mut tm_pending = Vec::new();
+        let mut done = 0usize;
+
+        // A failed/missing result for a force_fresh entry must not erase the old text.
+        let (_, missed) = apply_checked_results(
+            &mut project,
+            &[0],
+            vec![None],
+            &identity,
+            &HashMap::new(),
+            &sigs,
+            true,
+            "ai",
+            &mut tm_pending,
+            &mut done,
+        );
+        assert_eq!(missed, vec![0]);
+        assert_eq!(project.entries[0].translation, "Privet");
+        assert_eq!(project.entries[0].status, "ai");
+        assert_eq!(project.entries[0].params_sig, "sig-old");
+        assert_eq!(done, 0);
+
+        // An untranslated copy is rejected too, leaving the old translation intact.
+        let (_, missed) = apply_checked_results(
+            &mut project,
+            &[0],
+            vec![Some("Hello".into())],
+            &identity,
+            &HashMap::new(),
+            &sigs,
+            true,
+            "ai",
+            &mut tm_pending,
+            &mut done,
+        );
+        assert_eq!(missed, vec![0]);
+        assert_eq!(project.entries[0].translation, "Privet");
+
+        // Only an accepted result replaces translation, status and signature.
+        let (rows, missed) = apply_checked_results(
+            &mut project,
+            &[0],
+            vec![Some("Новый".into())],
+            &identity,
+            &HashMap::new(),
+            &sigs,
+            true,
+            "ai",
+            &mut tm_pending,
+            &mut done,
+        );
+        assert!(missed.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(project.entries[0].translation, "Новый");
+        assert_eq!(project.entries[0].status, "ai");
+        assert_eq!(project.entries[0].params_sig, "sig-new");
+        assert_eq!(done, 1);
     }
 }

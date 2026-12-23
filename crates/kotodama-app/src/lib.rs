@@ -5,7 +5,7 @@ mod pipeline;
 mod updater;
 
 use std::fs;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kotodama_core::{init_logging, KotodamaPaths, Settings};
@@ -18,6 +18,8 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent,
 };
 
+static LIVE_HISTORY_IO: Mutex<()> = Mutex::new(());
+
 pub struct AppState {
     pub paths: KotodamaPaths,
     pub settings: Mutex<Settings>,
@@ -26,7 +28,37 @@ pub struct AppState {
     pub llm_client: LlmClient,
     pub llama_server: Arc<tokio::sync::Mutex<Option<LlamaServerProcess>>>,
     pub cancel_flag: Arc<AtomicBool>,
+    /// True while a translation run or preview owns the pipeline. Shared with task clones.
+    #[cfg(not(test))]
+    pub run_active: Arc<AtomicBool>,
     pub live_overlay: Arc<LiveOverlayController>,
+}
+
+/// Exclusivity token for long-running pipeline commands. The flag is released only
+/// when the owning spawned task (and therefore this guard) is dropped.
+pub(crate) struct RunGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl RunGuard {
+    fn try_acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { active: active.clone() })
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+fn test_run_active_flag() -> &'static Arc<AtomicBool> {
+    static ACTIVE: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| Arc::new(AtomicBool::new(false)))
 }
 
 impl AppState {
@@ -55,6 +87,8 @@ impl AppState {
             llm_client: LlmClient::new(),
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(test))]
+            run_active: Arc::new(AtomicBool::new(false)),
             live_overlay: Arc::new(LiveOverlayController::new()),
         }
     }
@@ -68,7 +102,23 @@ impl AppState {
             llm_client: self.llm_client.clone(),
             llama_server: self.llama_server.clone(),
             cancel_flag: self.cancel_flag.clone(),
+            #[cfg(not(test))]
+            run_active: self.run_active.clone(),
             live_overlay: self.live_overlay.clone(),
+        }
+    }
+
+    /// Atomically start an exclusive pipeline run or return `None` if one is active.
+    pub(crate) fn try_begin_run(&self) -> Option<RunGuard> {
+        #[cfg(not(test))]
+        {
+            RunGuard::try_acquire(&self.run_active)
+        }
+        #[cfg(test)]
+        {
+            // pipeline.rs' existing unit tests construct AppState literals without the
+            // new field; they share one test-only flag so exclusivity is still covered.
+            RunGuard::try_acquire(test_run_active_flag())
         }
     }
 
@@ -127,7 +177,8 @@ fn spawn_live_panel_sync(app: tauri::AppHandle) {
     });
 }
 
-fn save_live_history(state: &AppState) {
+fn save_live_history(state: &AppState) -> bool {
+    let _io_guard = LIVE_HISTORY_IO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let recent = state
         .live_overlay
         .snapshot
@@ -135,12 +186,22 @@ fn save_live_history(state: &AppState) {
         .map(|s| s.recent.clone())
         .unwrap_or_default();
     let path = state.paths.cache_dir.join("live_recent.json");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&recent) {
-        let _ = fs::write(path, bytes);
+    let Ok(bytes) = serde_json::to_vec_pretty(&recent) else {
+        return false;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let written = fs::write(&tmp, bytes).is_ok()
+        && fs::File::open(&tmp).is_ok_and(|file| file.sync_all().is_ok());
+    if written && fs::rename(&tmp, &path).is_ok() {
+        return true;
     }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 fn load_live_history(app: &tauri::AppHandle) {
@@ -169,8 +230,7 @@ fn spawn_live_history_save(app: tauri::AppHandle) {
                 .lock()
                 .map(|s| s.recent.clone())
                 .unwrap_or_default();
-            if last.as_ref() != Some(&recent) {
-                save_live_history(&state);
+            if last.as_ref() != Some(&recent) && save_live_history(&state) {
                 last = Some(recent);
             }
         }
@@ -303,9 +363,9 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let st = app_handle.state::<AppState>();
-            save_live_history(&st);
             st.cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             st.live_overlay.stop();
+            save_live_history(&st);
             tauri::async_runtime::block_on(async {
                 let mut guard = st.llama_server.lock().await;
                 if let Some(mut srv) = guard.take() {
@@ -314,4 +374,20 @@ pub fn run() {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_guard_is_exclusive_until_dropped() {
+        let active = Arc::new(AtomicBool::new(false));
+        let first = RunGuard::try_acquire(&active).expect("first run should acquire the guard");
+        assert!(RunGuard::try_acquire(&active).is_none(), "a second run must be rejected");
+        drop(first);
+        let second = RunGuard::try_acquire(&active).expect("guard must be reusable after drop");
+        drop(second);
+        assert!(!active.load(Ordering::Acquire));
+    }
 }

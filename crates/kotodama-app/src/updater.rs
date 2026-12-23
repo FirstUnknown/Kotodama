@@ -1,5 +1,7 @@
-use std::fs;
-use std::time::Duration;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -145,11 +147,68 @@ fn quote_powershell(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-#[cfg(target_os = "windows")]
-fn spawn_restart_helper(target: &std::path::Path, staged: &std::path::Path, tag: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
+fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
 
-    let mut script = r#"$ErrorActionPreference = 'SilentlyContinue'
+fn staging_file_path(exe: &Path, sha256: &str, nonce: u128) -> PathBuf {
+    let filename = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(ASSET_NAME);
+    let short_hash = sha256.get(..16).unwrap_or(sha256);
+    exe.with_file_name(format!(
+        "{filename}.{short_hash}.{}.{nonce}.kotodama-update",
+        std::process::id()
+    ))
+}
+
+fn write_staged_update(exe: &Path, sha256: &str, bytes: &[u8]) -> Result<PathBuf> {
+    if !valid_sha256_hex(sha256) {
+        bail!("Некорректный SHA-256 обновления");
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u128 {
+        let staged = staging_file_path(exe, sha256, nonce.wrapping_add(attempt));
+        match OpenOptions::new().write(true).create_new(true).open(&staged) {
+            Ok(mut file) => {
+                let written = (|| -> std::io::Result<()> {
+                    file.write_all(bytes)?;
+                    file.sync_all()
+                })();
+                if let Err(error) = written {
+                    let _ = fs::remove_file(&staged);
+                    return Err(error).context("Не удалось сохранить скачанное обновление");
+                }
+                return Ok(staged);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("Не удалось создать временный файл обновления"),
+        }
+    }
+    bail!("Не удалось создать уникальный временный файл обновления")
+}
+
+#[cfg(target_os = "windows")]
+fn sanitize_update_tag(tag: &str) -> String {
+    tag.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        .take(64)
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn build_restart_script(
+    target: &Path,
+    staged: &Path,
+    backup: &Path,
+    expected_sha: &str,
+    tag: &str,
+) -> String {
+    let script = r#"$ErrorActionPreference = 'SilentlyContinue'
 $oldPid = __PID__
 for ($i = 0; $i -lt 80; $i++) {
   if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
@@ -157,10 +216,36 @@ for ($i = 0; $i -lt 80; $i++) {
 }
 $target = '__TARGET__'
 $staged = '__STAGED__'
+$backup = '__BACKUP__'
+$expected = '__SHA__'
+$actual = ''
+try {
+  $actual = (Get-FileHash -LiteralPath $staged -Algorithm SHA256 -ErrorAction Stop).Hash
+} catch {
+  Remove-Item -LiteralPath $staged -Force
+  Remove-Item -LiteralPath $PSCommandPath -Force
+  exit 2
+}
+if ($actual.ToLowerInvariant() -ne $expected) {
+  Remove-Item -LiteralPath $staged -Force
+  Remove-Item -LiteralPath $PSCommandPath -Force
+  exit 2
+}
+try {
+  if (Test-Path -LiteralPath $target -PathType Leaf) {
+    Copy-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop
+  }
+} catch {
+  Remove-Item -LiteralPath $staged -Force
+  Remove-Item -LiteralPath $PSCommandPath -Force
+  exit 4
+}
 $moved = $false
 for ($i = 0; $i -lt 120; $i++) {
   try {
-    if (Test-Path -LiteralPath $staged) {
+    if (Test-Path -LiteralPath $staged -PathType Leaf) {
+      $now = (Get-FileHash -LiteralPath $staged -Algorithm SHA256 -ErrorAction Stop).Hash
+      if ($now.ToLowerInvariant() -ne $expected) { break }
       Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
       $moved = $true
       break
@@ -169,22 +254,83 @@ for ($i = 0; $i -lt 120; $i++) {
   Start-Sleep -Milliseconds 500
 }
 if ($moved) {
-  Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)
-  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-  exit 0
+  try {
+    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -ErrorAction Stop
+    Remove-Item -LiteralPath $PSCommandPath -Force
+    exit 0
+  } catch {
+    if (Test-Path -LiteralPath $backup -PathType Leaf) {
+      Copy-Item -LiteralPath $backup -Destination $target -Force
+      Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)
+    }
+    Remove-Item -LiteralPath $PSCommandPath -Force
+    exit 3
+  }
 }
+Remove-Item -LiteralPath $staged -Force
+Remove-Item -LiteralPath $PSCommandPath -Force
 exit 1
-"#
-    .replace("__PID__", &std::process::id().to_string())
-    .replace("__TARGET__", &quote_powershell(&target.display().to_string()))
-    .replace("__STAGED__", &quote_powershell(&staged.display().to_string()));
-    let marker = format!("# Kotodama update {tag}\r\n");
-    script = format!("{marker}{script}");
-    let script_path = std::env::temp_dir().join(format!("kotodama_update_{}.ps1", std::process::id()));
+"#;
+    let marker = format!("# Kotodama update {}\r\n", sanitize_update_tag(tag));
+    let script = script
+        .replace("__PID__", &std::process::id().to_string())
+        .replace("__TARGET__", &quote_powershell(&target.display().to_string()))
+        .replace("__STAGED__", &quote_powershell(&staged.display().to_string()))
+        .replace("__BACKUP__", &quote_powershell(&backup.display().to_string()))
+        .replace("__SHA__", expected_sha);
+    format!("{marker}{script}")
+}
+
+#[cfg(target_os = "windows")]
+fn write_new_helper_script(body: &[u8]) -> Result<PathBuf> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u128 {
+        let path = std::env::temp_dir().join(format!(
+            "kotodama_update_{}_{}_{}.ps1",
+            std::process::id(),
+            nonce.wrapping_add(attempt),
+            attempt
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let written = (|| -> std::io::Result<()> {
+                    file.write_all(body)?;
+                    file.sync_all()
+                })();
+                if let Err(error) = written {
+                    let _ = fs::remove_file(&path);
+                    return Err(error).context("Не удалось записать скрипт перезапуска обновления");
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("Не удалось создать скрипт перезапуска обновления"),
+        }
+    }
+    bail!("Не удалось создать уникальный скрипт перезапуска обновления")
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_restart_helper(
+    target: &Path,
+    staged: &Path,
+    backup: &Path,
+    expected_sha: &str,
+    tag: &str,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    if !valid_sha256_hex(expected_sha) {
+        bail!("Некорректный SHA-256 обновления");
+    }
+    let script = build_restart_script(target, staged, backup, expected_sha, tag);
     let mut body = Vec::with_capacity(script.len() + 3);
     body.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     body.extend_from_slice(script.as_bytes());
-    fs::write(&script_path, body).context("Не удалось записать скрипт перезапуска обновления")?;
+    let script_path = write_new_helper_script(&body)?;
 
     let mut command = std::process::Command::new("powershell.exe");
     command
@@ -194,8 +340,13 @@ exit 1
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(0x08000000);
-    command.spawn().context("Не удалось запустить скрипт перезапуска обновления")?;
-    Ok(())
+    match command.spawn() {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&script_path);
+            Err(error).context("Не удалось запустить скрипт перезапуска обновления")
+        }
+    }
 }
 
 async fn install_update_inner(app: &AppHandle) -> Result<Value> {
@@ -245,15 +396,34 @@ async fn install_update_inner(app: &AppHandle) -> Result<Value> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(ASSET_NAME);
-    let staged = exe.with_file_name(format!("{filename}.kotodama-update"));
-    let probe = exe.with_file_name(".kotodama-write-test");
-    fs::write(&probe, b"test")
+    let backup = exe.with_file_name(format!("{filename}.kotodama-backup"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = exe.with_file_name(format!(
+        ".kotodama-write-test-{}-{nonce}",
+        std::process::id()
+    ));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
         .context("Нет прав на запись рядом с Kotodama.exe. Переместите программу в папку, доступную для записи.")?;
     let _ = fs::remove_file(&probe);
-    fs::write(&staged, &bytes).context("Не удалось сохранить скачанное обновление")?;
+    let staged = write_staged_update(&exe, &expected_sha, &bytes)?;
 
     #[cfg(target_os = "windows")]
-    spawn_restart_helper(&exe, &staged, info["tag"].as_str().unwrap_or(""))?;
+    if let Err(error) = spawn_restart_helper(
+        &exe,
+        &staged,
+        &backup,
+        &expected_sha,
+        info["tag"].as_str().unwrap_or(""),
+    ) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
 
     let app_for_exit = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -310,5 +480,58 @@ mod tests {
         let mut no_digest = release.clone();
         no_digest["assets"][1].as_object_mut().unwrap().remove("digest");
         assert_eq!(describe_release(&no_digest).unwrap()["install_available"], false);
+    }
+
+    #[test]
+    fn sha256_helper_accepts_only_64_hex_digits() {
+        assert!(valid_sha256_hex(&"a".repeat(64)));
+        assert!(!valid_sha256_hex(&"a".repeat(63)));
+        assert!(!valid_sha256_hex(&format!("{}g", "a".repeat(63))));
+    }
+
+    #[test]
+    fn staged_update_is_created_new_with_hash_and_nonce_in_name() {
+        let base = std::env::temp_dir().join(format!(
+            "kotodama_updater_stage_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let exe = base.join("Kotodama.exe");
+        let sha = "b".repeat(64);
+        let first = write_staged_update(&exe, &sha, b"first payload").unwrap();
+        let second = write_staged_update(&exe, &sha, b"second payload").unwrap();
+        assert_ne!(first, second, "every download must get a fresh create_new path");
+        assert!(first.file_name().unwrap().to_string_lossy().contains(&sha[..16]));
+        assert_eq!(fs::read(&first).unwrap(), b"first payload");
+        assert_eq!(fs::read(&second).unwrap(), b"second payload");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn restart_helper_rechecks_hash_before_move_and_keeps_rollback_copy() {
+        let target = Path::new(r"C:\Games\Kotodama\Kotodama.exe");
+        let staged = Path::new(r"C:\Games\Kotodama\Kotodama.exe.old'quote");
+        let backup = Path::new(r"C:\Games\Kotodama\Kotodama.exe.kotodama-backup");
+        let sha = "a".repeat(64);
+        let script = build_restart_script(
+            target,
+            staged,
+            backup,
+            &sha,
+            "v9.9.9\r\nWrite-Host PWNED",
+        );
+        assert!(script.contains(&format!("$expected = '{sha}'")));
+        assert!(
+            script.find("Get-FileHash").unwrap() < script.find("Move-Item").unwrap(),
+            "the staged file must be hashed again before the helper moves it"
+        );
+        assert!(script.contains("Copy-Item -LiteralPath $target -Destination $backup"));
+        assert!(script.contains("Copy-Item -LiteralPath $backup -Destination $target"));
+        assert!(script.contains(".old''quote"), "PowerShell single quotes must be escaped");
+        assert!(!script.lines().any(|line| line.contains("Write-Host PWNED")));
     }
 }

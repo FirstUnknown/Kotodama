@@ -216,6 +216,16 @@ impl Settings {
         fs::rename(&tmp, path)?;
         Ok(())
     }
+
+    /// Serialize settings for the webview without credential material.
+    /// `cloud_keys` stays in the in-memory Settings and in settings.json only.
+    pub fn frontend_json(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.remove("cloud_keys");
+        }
+        value
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,5 +522,26 @@ mod tests {
                 p.url
             );
         }
+    }
+
+    #[test]
+    fn frontend_json_never_contains_cloud_keys() {
+        let mut settings = Settings::default();
+        settings
+            .cloud_keys
+            .insert("gemini".into(), "super-secret-test-key".into());
+        let public = settings.frontend_json();
+        assert!(public.get("cloud_keys").is_none());
+        assert!(!public.to_string().contains("super-secret-test-key"));
+        // Internal storage must remain intact and serializable for persistence.
+        assert_eq!(
+            settings.cloud_keys.get("gemini").map(String::as_str),
+            Some("super-secret-test-key")
+        );
+        let persisted = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            persisted["cloud_keys"]["gemini"].as_str(),
+            Some("super-secret-test-key")
+        );
     }
 }

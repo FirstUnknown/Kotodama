@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kotodama_core::{
@@ -19,8 +19,9 @@ use kotodama_ocr::overlay::{Hotkey, DEFAULT_HOTKEYS};
 use kotodama_tm::TranslationMemory;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::pipeline::{
     apply_glossary_preserving_tags, build_refresh_preview, extract_project_only, reinject_project, resolve_llm_endpoint,
@@ -76,6 +77,9 @@ fn arg_u64(args: &[Value], idx: usize, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+const RUN_BUSY_ERROR: &str =
+    "Другой перевод или пробный перевод уже выполняется. Дождитесь его завершения или остановите текущий запуск.";
+
 fn open_in_shell(target: &str) -> Value {
     #[cfg(target_os = "windows")]
     {
@@ -126,6 +130,98 @@ fn open_in_shell(target: &str) -> Value {
     {
         let _ = target;
         json!({ "ok": false, "error": "Unsupported OS" })
+    }
+}
+
+const DANGEROUS_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "bat", "cmd", "ps1", "psm1", "psd1", "scr", "com", "msi", "msp", "cpl",
+    "hta", "vbs", "vbe", "js", "jse", "wsf", "wsh", "lnk", "pif", "sys", "ocx", "drv", "reg",
+    "scf", "inf", "url", "application", "appref-ms", "jnlp", "jar",
+    // Engine-executed scripts and code-bearing packages. A localization patch can
+    // inject game code through these even when it contains no PE executable.
+    "rpy", "rpyc", "rpym", "rpymc", "py", "pyc", "pyo", "pyw", "gd", "gdc", "pck", "pak",
+    "uasset", "umap", "uexp", "ucas", "utoc", "lua", "luac", "sh", "bash", "rpa",
+];
+
+fn is_dangerous_extension(extension: &str) -> bool {
+    DANGEROUS_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+}
+
+/// Extension after Windows' trailing-dot/space normalization.
+fn entry_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_lowercase()
+}
+
+/// Executable/script filename regardless of headers. Used to refuse handing
+/// arbitrary files to ShellExecute.
+fn has_dangerous_extension(path: &Path) -> bool {
+    is_dangerous_extension(&entry_extension(path))
+}
+
+fn executable_magic(head: &[u8]) -> bool {
+    head.starts_with(b"MZ") || head.starts_with(b"\x7fELF") || head.starts_with(b"#!")
+}
+
+fn read_magic(path: &Path) -> Vec<u8> {
+    let mut head = [0u8; 8];
+    match fs::File::open(path).and_then(|mut file| file.read(&mut head)) {
+        Ok(n) => head[..n].to_vec(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn validated_http_url(target: &str) -> Result<String, String> {
+    let raw = target.trim();
+    let parsed = reqwest::Url::parse(raw).map_err(|_| "Некорректная ссылка".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Разрешено открывать только http/https-ссылки без логина и пароля".into());
+    }
+    Ok(parsed.to_string())
+}
+
+fn open_url_in_shell(target: &str) -> Value {
+    match validated_http_url(target) {
+        Ok(url) => open_in_shell(&url),
+        Err(error) => json!({ "ok": false, "error": error }),
+    }
+}
+
+fn validate_open_file_target(target: &str) -> Result<(), String> {
+    let raw = target.trim();
+    if raw.is_empty() {
+        return Err("Пустой путь".into());
+    }
+    let path = Path::new(raw);
+    let meta = fs::metadata(path).map_err(|_| "Файл или папка не найдены".to_string())?;
+    if meta.is_file() && (has_dangerous_extension(path) || executable_magic(&read_magic(path))) {
+        return Err("Исполняемые файлы и скрипты нельзя открывать этой командой".into());
+    }
+    if !meta.is_file() && !meta.is_dir() {
+        return Err("Поддерживаются только обычные файлы и папки".into());
+    }
+    Ok(())
+}
+
+fn open_file_in_shell(target: &str) -> Value {
+    if let Err(error) = validate_open_file_target(target) {
+        return json!({ "ok": false, "error": error });
+    }
+    open_in_shell(target.trim())
+}
+
+fn open_folder_in_shell(target: &str) -> Value {
+    let raw = target.trim();
+    match fs::metadata(raw) {
+        Ok(meta) if meta.is_dir() => open_in_shell(raw),
+        _ => json!({ "ok": false, "error": "Папка не найдена" }),
     }
 }
 
@@ -228,9 +324,10 @@ pub async fn api_dispatch(
         "open_data_folder" => open_in_shell(&state.paths.data_dir.display().to_string()),
         "open_folder" => {
             let target = arg_str(&args, 0).unwrap_or_else(|| state.paths.data_dir.display().to_string());
-            open_in_shell(&target)
+            open_folder_in_shell(&target)
         }
-        "open_file" | "open_url" => open_in_shell(&arg_str(&args, 0).unwrap_or_default()),
+        "open_file" => open_file_in_shell(&arg_str(&args, 0).unwrap_or_default()),
+        "open_url" => open_url_in_shell(&arg_str(&args, 0).unwrap_or_default()),
         "open_download_log" => open_in_shell(&state.paths.logs_dir.join("kotodama.log").display().to_string()),
         "reveal" => {
             let target = arg_str(&args, 0).unwrap_or_default();
@@ -256,6 +353,7 @@ pub async fn api_dispatch(
                 "panel_collapsed": state.live_overlay.panel_collapsed(),
                 "speed": snap.speed,
                 "recent": snap.recent,
+                "last_error": snap.last_error,
                 "ocr": {
                     "ok": snap.ocr_ok || ocr.models_present,
                     "name": snap.ocr_name,
@@ -264,7 +362,7 @@ pub async fn api_dispatch(
                 "ocr_ready": ocr.ocr_ready,
                 "models_present": ocr.models_present,
                 "autostart": st.live_autostart,
-                "settings": st,
+                "settings": st.frontend_json(),
             })
         }
         "overlay_start" | "overlay_restart" => handle_overlay_start(&state).await,
@@ -614,10 +712,21 @@ pub async fn api_dispatch(
         }
         "font_fix" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            match FontFixer::fix(Path::new(&path), &state.paths.resources_dir) {
-                Ok(applied) => json!({
+            let det = detect_game(Path::new(&path));
+            let project_path = if det.ok { det.path } else { path.clone() };
+            let project_dir = TranslationProject::find_project_dir(&state.paths.projects_dir, &project_path)
+                .unwrap_or_else(|| {
+                    TranslationProject::project_dir(&state.paths.projects_dir, Path::new(&project_path))
+                });
+            match FontFixer::fix_with_project(
+                Path::new(&path),
+                &state.paths.resources_dir,
+                Some(&project_dir),
+            ) {
+                Ok(outcome) => json!({
                     "ok": true,
-                    "applied": applied,
+                    "applied": outcome.applied,
+                    "backed_up": !outcome.modified_files.is_empty() || !outcome.added_files.is_empty(),
                     "message": "Кириллический шрифт PT Sans успешно внедрён!"
                 }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -625,7 +734,13 @@ pub async fn api_dispatch(
         }
         "font_restore" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            match FontFixer::restore(Path::new(&path)) {
+            let det = detect_game(Path::new(&path));
+            let project_path = if det.ok { det.path } else { path.clone() };
+            let project_dir = TranslationProject::find_project_dir(&state.paths.projects_dir, &project_path)
+                .unwrap_or_else(|| {
+                    TranslationProject::project_dir(&state.paths.projects_dir, Path::new(&project_path))
+                });
+            match FontFixer::restore_with_project(Path::new(&path), &project_dir) {
                 Ok(restored) => json!({
                     "ok": true,
                     "restored": restored,
@@ -666,11 +781,18 @@ pub async fn api_dispatch(
             })
         }
         "preview" => {
-            state.cancel_flag.store(false, Ordering::SeqCst);
             let opts = args.first().cloned().unwrap_or(Value::Null);
+            let Some(run_guard) = state.try_begin_run() else {
+                return Ok(json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR }));
+            };
+            if let Err(error) = validate_pipeline_cloud_binding(&state, &opts) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
+            state.cancel_flag.store(false, Ordering::SeqCst);
             let app_clone = app.clone();
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
+                let _run_guard = run_guard;
                 if let Err(e) = run_preview(app_clone.clone(), &temp_state, opts).await {
                     unload_llama_if_unused(&temp_state).await;
                     emit_event(&app_clone, json!({ "type": "preview_done", "ok": false, "error": e.to_string() }));
@@ -679,11 +801,18 @@ pub async fn api_dispatch(
             json!({ "ok": true })
         }
         "start" => {
-            state.cancel_flag.store(false, Ordering::SeqCst);
             let opts = args.first().cloned().unwrap_or(Value::Null);
+            let Some(run_guard) = state.try_begin_run() else {
+                return Ok(json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR }));
+            };
+            if let Err(error) = validate_pipeline_cloud_binding(&state, &opts) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
+            state.cancel_flag.store(false, Ordering::SeqCst);
             let app_clone = app.clone();
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
+                let _run_guard = run_guard;
                 run_translation_pipeline(app_clone, &temp_state, opts).await;
             });
             json!({ "ok": true })
@@ -741,7 +870,6 @@ pub async fn api_dispatch(
             studio_save_string(&state, &path, &raw_id, &tr)
         }
         "generate_ai_variations" => {
-            state.cancel_flag.store(false, Ordering::SeqCst);
             let src = arg_str(&args, 0).unwrap_or_default();
             let cur = arg_str(&args, 1).unwrap_or_default();
             let spk = arg_str(&args, 2).unwrap_or_default();
@@ -755,6 +883,16 @@ pub async fn api_dispatch(
                 }
             } else {
                 let opts = json!({ "mode": st.mode });
+                if st.mode == "cloud" {
+                    if let Err(error) = validate_cloud_endpoint_url(&st.cloud_base_url) {
+                        return Ok(json!({ "ok": false, "error": error }));
+                    }
+                    if let Err(error) =
+                        validate_saved_key_binding(&st, &st.cloud_provider, &st.cloud_base_url, "")
+                    {
+                        return Ok(json!({ "ok": false, "error": error }));
+                    }
+                }
                 let out_var = match resolve_llm_endpoint(&state, &opts).await {
                     Ok(ep) => {
                         let styles = state.active_styles.lock().expect("styles lock").clone();
@@ -1217,7 +1355,6 @@ pub async fn api_dispatch(
             }
         }
         "run_start" => {
-            state.cancel_flag.store(false, Ordering::SeqCst);
             let path = arg_str(&args, 0).unwrap_or_default();
             let mode = arg_str(&args, 1).unwrap_or_else(|| "local".into());
             let mut opts = match args.get(2) {
@@ -1228,9 +1365,17 @@ pub async fn api_dispatch(
                 m.insert("game_dir".into(), Value::String(path));
                 m.insert("mode".into(), Value::String(mode));
             }
+            let Some(run_guard) = state.try_begin_run() else {
+                return Ok(json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR }));
+            };
+            if let Err(error) = validate_pipeline_cloud_binding(&state, &opts) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
+            state.cancel_flag.store(false, Ordering::SeqCst);
             let app_clone = app.clone();
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
+                let _run_guard = run_guard;
                 run_translation_pipeline(app_clone, &temp_state, opts).await;
             });
             json!({ "ok": true })
@@ -1367,8 +1512,24 @@ pub async fn api_dispatch(
             json!({ "ok": true, "text": text })
         }
         "system_shutdown" => {
-            let _ = Command::new("shutdown").args(["/s", "/t", "60"]).spawn();
-            json!({ "ok": true })
+            let confirmed = app
+                .dialog()
+                .message("Выключить компьютер через 60 секунд? Сохраните работу в играх и документах.")
+                .title("Kotodama — подтверждение выключения")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::YesNo)
+                .blocking_show();
+            if !confirmed {
+                return Ok(json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "error": "Выключение компьютера отменено."
+                }));
+            }
+            match Command::new("shutdown").args(["/s", "/t", "60"]).spawn() {
+                Ok(_) => json!({ "ok": true, "seconds": 60 }),
+                Err(error) => json!({ "ok": false, "error": format!("Не удалось запланировать выключение: {error}") }),
+            }
         }
         "import_local_model" => {
             let preset_id = arg_str(&args, 0).unwrap_or_default();
@@ -1497,92 +1658,95 @@ pub async fn api_dispatch(
                     }
                 }
             }
-            let proj_dir = TranslationProject::find_project_dir(&state.paths.projects_dir, &det.path);
+            let (staged_import, archive_plan, staged_sha256) =
+                match stage_import_archive(Path::new(&zip_path)) {
+                    Ok(staged) => staged,
+                    Err(e) => return Ok(json!({ "ok": false, "error": e.to_string() })),
+                };
+            let total_files = archive_plan
+                .entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .count();
+            // Treat every patch as code. A blocklist can never cover every file type
+            // that a game engine understands, so every install gets a native warning.
+            let details = if archive_plan.executables.is_empty() {
+                let samples: Vec<String> = archive_plan
+                    .entries
+                    .iter()
+                    .filter(|entry| !entry.is_dir)
+                    .take(8)
+                    .map(|entry| import_rel_display(&entry.rel))
+                    .collect();
+                format!(
+                    "Файлов в архиве: {total_files}.\n\
+                     Известных исполняемых/скриптовых файлов не найдено, но патч может содержать \
+                     файлы, которые игра исполняет как код (сценарии, пакеты, ресурсы движка).\n\
+                     Примеры файлов:\n{}",
+                    samples.join("\n")
+                )
+            } else {
+                let shown: Vec<&str> = archive_plan
+                    .executables
+                    .iter()
+                    .take(12)
+                    .map(String::as_str)
+                    .collect();
+                let more = archive_plan.executables.len().saturating_sub(shown.len());
+                format!(
+                    "Файлов в архиве: {total_files}.\n\
+                     Потенциально исполняемых/скриптовых файлов: {}:\n{}{}",
+                    archive_plan.executables.len(),
+                    shown.join("\n"),
+                    if more > 0 { format!("\n…и ещё {more}") } else { String::new() },
+                )
+            };
+            let message = format!(
+                "{details}\n\n\
+                 Патч может заменить или добавить программы и код, которые исполняет игра. \
+                 Устанавливайте только патч из доверенного источника.\n\nПродолжить установку?"
+            );
+            let confirmed = app
+                .dialog()
+                .message(message)
+                .title("Kotodama — подтверждение установки патча")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::YesNo)
+                .blocking_show();
+            if !confirmed {
+                return Ok(json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "total_files": total_files,
+                    "executables": archive_plan.executables,
+                    "needs_executable_opt_in": !archive_plan.executables.is_empty(),
+                    "error": "Установка отменена: патч может изменить код игры. Требуется явное подтверждение."
+                }));
+            }
+            let project_dir = TranslationProject::find_project_dir(&state.paths.projects_dir, &det.path)
+                .or_else(|| Some(TranslationProject::project_dir(&state.paths.projects_dir, Path::new(&det.path))));
             let app_clone = app.clone();
+            let progress_app = app_clone.clone();
+            let game_root = canonical_game.clone();
             tauri::async_runtime::spawn(async move {
-                let gd = game_dir.clone();
-                let game_root = PathBuf::from(&gd);
                 let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let file = fs::File::open(&zip_path)?;
-                    let mut arch = zip::ZipArchive::new(file)?;
-                    let total = arch.len().max(1);
-                    if arch.len() > 20_000 {
-                        anyhow::bail!("Слишком много файлов в архиве (лимит 20000).");
-                    }
-                    let mut recorded_mod: Vec<String> = Vec::new();
-                    let mut recorded_added: Vec<String> = Vec::new();
-                    let mut archive_bytes: u64 = 0;
-                    const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-                    for i in 0..arch.len() {
-                        let mut entry = arch.by_index(i)?;
-                        let Some(rel) = entry.enclosed_name() else {
-                            continue;
-                        };
-                        archive_bytes = archive_bytes.saturating_add(entry.size());
-                        if archive_bytes > MAX_ARCHIVE_BYTES {
-                            anyhow::bail!("Архив слишком большой при распаковке (лимит 4 ГБ).");
-                        }
-                        if entry.is_dir() {
-                            fs::create_dir_all(game_root.join(&rel))?;
-                        } else {
-                            let out_p = game_root.join(&rel);
-                            let existed = out_p.is_file();
-                            if existed {
-                                // Snapshot the file being replaced so it can be restored.
-                                // If the snapshot fails, stop before modifying the game.
-                                if let Some(ref pd) = proj_dir {
-                                    BackupManager::snapshot_file(
-                                        pd,
-                                        &game_root,
-                                        &rel.to_string_lossy().replace('\\', "/"),
-                                    )?;
-                                }
-                            }
-                            if let Some(par) = out_p.parent() {
-                                fs::create_dir_all(par)?;
-                            }
-                            // Read fully to a temporary sibling, then rename atomically.
-                            let tmp_p = out_p.with_extension("kotodama_tmp");
-                            {
-                                let mut out_f = fs::File::create(&tmp_p)?;
-                                std::io::copy(&mut entry, &mut out_f)?;
-                                let _ = out_f.sync_all();
-                            }
-                            fs::rename(&tmp_p, &out_p)?;
-                            let rel_s = rel.to_string_lossy().replace('\\', "/");
-                            if existed {
-                                recorded_mod.push(rel_s);
-                            } else {
-                                recorded_added.push(rel_s);
-                            }
-                        }
-                        let frac = (i + 1) as f64 / total as f64;
-                        emit_event(&app_clone, json!({
-                            "type": "import",
-                            "done": i + 1,
-                            "total": total,
-                            "fraction": frac,
-                            "message": format!("Распаковка {}/{total}...", i + 1)
-                        }));
-                    }
-                    // Register created files in the manifest so Kotodama's restore removes them.
-                    if let Some(ref pd) = proj_dir {
-                        for rel in &recorded_added {
-                            if let Err(e) = BackupManager::record_added_file(pd, &game_root, rel) {
-                                tracing::warn!("record_added_file({rel}) failed: {e}");
-                            }
-                        }
-                        for rel in &recorded_mod {
-                            let mut m = BackupManager::load_manifest(pd, &game_root);
-                            if !m.modified_files.contains(rel) {
-                                m.modified_files.push(rel.clone());
-                                if let Err(e) = BackupManager::save_manifest(pd, &m) {
-                                    tracing::warn!("save_manifest failed: {e}");
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
+                    install_import_archive(
+                        &staged_import.path,
+                        &game_root,
+                        project_dir.as_deref(),
+                        true,
+                        Some(&staged_sha256),
+                        |done, total| {
+                            let frac = done as f64 / total as f64;
+                            emit_event(&progress_app, json!({
+                                "type": "import",
+                                "done": done,
+                                "total": total,
+                                "fraction": frac,
+                                "message": format!("Распаковка {done}/{total}...")
+                            }));
+                        },
+                    )
                 }).await.unwrap_or_else(|e| Err(anyhow::anyhow!(e.to_string())));
                 match res {
                     Ok(_) => emit_event(&app, json!({ "type": "import_done", "ok": true, "game": game_dir, "message": "Патч установлен!" })),
@@ -1779,6 +1943,441 @@ pub async fn api_dispatch(
     Ok(out)
 }
 
+const MAX_IMPORT_ENTRIES: usize = 20_000;
+const MAX_IMPORT_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+static IMPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ImportEntryPlan {
+    index: usize,
+    rel: PathBuf,
+    is_dir: bool,
+    size: u64,
+}
+
+struct ImportArchivePlan {
+    entries: Vec<ImportEntryPlan>,
+    executables: Vec<String>,
+}
+
+struct ImportRollbackEntry {
+    rel: PathBuf,
+    existed: bool,
+    previous: Option<PathBuf>,
+}
+
+fn import_rel_display(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn is_reserved_windows_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit()
+}
+
+fn validate_import_relative(rel: &Path) -> anyhow::Result<()> {
+    if rel.as_os_str().is_empty() {
+        anyhow::bail!("Пустое имя файла в архиве");
+    }
+    for component in rel.components() {
+        let std::path::Component::Normal(part) = component else {
+            anyhow::bail!("Архив содержит недопустимый путь: {}", rel.display());
+        };
+        let name = part.to_string_lossy();
+        // ':' would create an NTFS alternate data stream; trailing dots/spaces alias
+        // other names on Windows; reserved device names are not regular files.
+        if name.is_empty()
+            || name.contains(':')
+            || name.ends_with([' ', '.'])
+            || is_reserved_windows_name(&name)
+        {
+            anyhow::bail!("Архив содержит недопустимое имя файла: {}", rel.display());
+        }
+    }
+    Ok(())
+}
+
+fn inspect_import_archive(zip_path: &Path) -> anyhow::Result<ImportArchivePlan> {
+    let file = fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    if archive.len() > MAX_IMPORT_ENTRIES {
+        anyhow::bail!("Слишком много файлов в архиве (лимит {MAX_IMPORT_ENTRIES}).");
+    }
+    let mut entries = Vec::with_capacity(archive.len());
+    let mut executables = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let displayed_name = entry
+            .name()
+            .map(|name| name.into_owned())
+            .unwrap_or_else(|_| "<нечитаемое имя>".to_string());
+        let Some(rel) = entry.enclosed_name() else {
+            anyhow::bail!("Архив содержит путь, выходящий за папку игры: {displayed_name}");
+        };
+        validate_import_relative(&rel)?;
+        let is_dir = entry.is_dir();
+        let size = entry.size();
+        if !is_dir {
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_IMPORT_ARCHIVE_BYTES {
+                anyhow::bail!("Архив слишком большой при распаковке (лимит 4 ГБ).");
+            }
+            let mut head = [0u8; 8];
+            let read = entry.read(&mut head)?;
+            if has_dangerous_extension(&rel) || executable_magic(&head[..read]) {
+                executables.push(import_rel_display(&rel));
+            }
+        }
+        entries.push(ImportEntryPlan {
+            index,
+            rel,
+            is_dir,
+            size,
+        });
+    }
+    Ok(ImportArchivePlan {
+        entries,
+        executables,
+    })
+}
+
+struct StagedImportArchive {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for StagedImportArchive {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Copy the user's ZIP once into a private staging directory. Inspection and
+/// extraction both use this snapshot, so replacing the original file after the
+/// warning dialog cannot change what gets installed.
+fn stage_import_archive(
+    zip_path: &Path,
+) -> anyhow::Result<(StagedImportArchive, ImportArchivePlan, String)> {
+    let dir = unique_import_journal_dir()?;
+    let staged_path = dir.join("patch.zip");
+    let result = (|| -> anyhow::Result<(ImportArchivePlan, String)> {
+        let mut source = fs::File::open(zip_path)?;
+        let mut target = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)?;
+        let mut limited = Read::take(&mut source, MAX_IMPORT_ARCHIVE_BYTES + 1);
+        let copied = std::io::copy(&mut limited, &mut target)?;
+        if copied > MAX_IMPORT_ARCHIVE_BYTES {
+            anyhow::bail!("ZIP-архив слишком большой (лимит 4 ГБ).");
+        }
+        target.sync_all()?;
+        drop(target);
+        let sha256 = sha256_file(&staged_path)?;
+        let plan = inspect_import_archive(&staged_path)?;
+        Ok((plan, sha256))
+    })();
+    match result {
+        Ok((plan, sha256)) => Ok((
+            StagedImportArchive {
+                dir,
+                path: staged_path,
+            },
+            plan,
+            sha256,
+        )),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&dir);
+            Err(error)
+        }
+    }
+}
+
+/// Resolve a destination below the canonical game root, rejecting symlinks/junctions
+/// that escape it as well as non-regular files. Missing components are allowed.
+fn ensure_import_destination(root: &Path, rel: &Path) -> anyhow::Result<PathBuf> {
+    let out = root.join(rel);
+    let mut probe = Some(out.as_path());
+    while let Some(path) = probe {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let canonical = path.canonicalize().map_err(|e| {
+                    anyhow::anyhow!("Не удалось проверить путь {}: {e}", path.display())
+                })?;
+                if !canonical.starts_with(root) {
+                    anyhow::bail!(
+                        "Путь {} выходит за папку игры через ссылку или junction",
+                        rel.display()
+                    );
+                }
+                if path == out.as_path() {
+                    if meta.file_type().is_symlink() {
+                        anyhow::bail!("Нельзя заменять символическую ссылку: {}", rel.display());
+                    }
+                    if !meta.is_file() && !meta.is_dir() {
+                        anyhow::bail!("Необычный тип файла в папке игры: {}", rel.display());
+                    }
+                } else if !meta.is_dir() {
+                    anyhow::bail!("Родительский путь не является папкой: {}", rel.display());
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                probe = path.parent();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(out)
+}
+
+fn unique_import_tmp(out: &Path) -> PathBuf {
+    let seq = IMPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    out.with_file_name(format!(
+        ".kotodama_import_{}_{}.tmp",
+        std::process::id(),
+        seq
+    ))
+}
+
+fn unique_import_journal_dir() -> anyhow::Result<PathBuf> {
+    let seq = IMPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kotodama_import_journal_{}_{}_{}",
+        std::process::id(),
+        seq,
+        nonce
+    ));
+    fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn prune_empty_import_dirs(root: &Path, start: Option<&Path>) {
+    let mut current = start;
+    while let Some(dir) = current {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        let empty = fs::read_dir(dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty || fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn rollback_import_entries(
+    game_root: &Path,
+    entries: &[ImportRollbackEntry],
+    project_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut removed_new: Vec<String> = Vec::new();
+    for entry in entries.iter().rev() {
+        let destination = game_root.join(&entry.rel);
+        if entry.existed {
+            let result = match entry.previous.as_ref() {
+                Some(previous) => fs::copy(previous, &destination).map(|_| ()),
+                None => Err(std::io::Error::other("нет снимка предыдущего файла")),
+            };
+            if let Err(error) = result {
+                errors.push(format!("не восстановлен {}: {error}", entry.rel.display()));
+            }
+        } else {
+            match fs::remove_file(&destination) {
+                Ok(()) => {
+                    prune_empty_import_dirs(game_root, destination.parent());
+                    removed_new.push(import_rel_display(&entry.rel));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // The write never landed, but the write-ahead record did.
+                    removed_new.push(import_rel_display(&entry.rel));
+                }
+                Err(error) => {
+                    errors.push(format!("не удалён новый файл {}: {error}", entry.rel.display()));
+                }
+            }
+        }
+    }
+    // A rolled-back new file must not stay listed as Kotodama-created: if the user
+    // later creates a file at that path, restore must not delete their file.
+    if let Some(project_dir) = project_dir
+        && !removed_new.is_empty()
+    {
+        match BackupManager::try_load_manifest(project_dir, game_root) {
+            Ok(mut manifest) => {
+                let before = manifest.added_files.len();
+                manifest
+                    .added_files
+                    .retain(|rel| !removed_new.iter().any(|removed| removed == rel));
+                if manifest.added_files.len() != before
+                    && let Err(error) = BackupManager::save_manifest(project_dir, &manifest)
+                {
+                    errors.push(format!("не удалось очистить манифест после отката: {error}"));
+                }
+            }
+            Err(error) => errors.push(format!("не удалось прочитать манифест после отката: {error}")),
+        }
+    }
+    errors
+}
+
+/// Install a patch ZIP transactionally. Every existing destination is snapshotted
+/// and recorded in the backup manifest before it is replaced; every new file is
+/// recorded before it is created. Any failure rolls back all earlier writes in
+/// this invocation (new files are removed, replaced files restored).
+fn install_import_archive(
+    zip_path: &Path,
+    game_root: &Path,
+    project_dir: Option<&Path>,
+    allow_executables: bool,
+    expected_sha256: Option<&str>,
+    mut progress: impl FnMut(usize, usize),
+) -> anyhow::Result<()> {
+    if let Some(expected_sha256) = expected_sha256 {
+        let actual = sha256_file(zip_path)?;
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            anyhow::bail!("ZIP-архив изменился после подтверждения — установка отменена.");
+        }
+    }
+    let plan = inspect_import_archive(zip_path)?;
+    if !allow_executables && !plan.executables.is_empty() {
+        anyhow::bail!(
+            "Архив содержит исполняемые файлы или скрипты ({}). Для установки требуется явное подтверждение.",
+            plan.executables.len()
+        );
+    }
+    let canonical_root = game_root
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("Не удалось открыть папку игры {}: {e}", game_root.display()))?;
+    let journal_dir = unique_import_journal_dir()?;
+    let mut rollback: Vec<ImportRollbackEntry> = Vec::new();
+
+    let result = (|| -> anyhow::Result<()> {
+        let file = fs::File::open(zip_path)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+        let total = plan.entries.len().max(1);
+        for (position, item) in plan.entries.iter().enumerate() {
+            let mut entry = archive.by_index(item.index)?;
+            let Some(rel) = entry.enclosed_name() else {
+                anyhow::bail!("Архив содержит недопустимый путь");
+            };
+            validate_import_relative(&rel)?;
+            if rel != item.rel || entry.is_dir() != item.is_dir || entry.size() != item.size {
+                anyhow::bail!("ZIP-архив изменился во время установки — операция отменена.");
+            }
+            if item.is_dir {
+                // Directory entries are only validated; file writes create their parents.
+                // This also means rollback never leaves empty archive-created directories.
+                progress(position + 1, total);
+                continue;
+            }
+            let out_path = ensure_import_destination(&canonical_root, &rel)?;
+            let existed = match fs::symlink_metadata(&out_path) {
+                Ok(meta) if meta.is_file() => true,
+                Ok(_) => anyhow::bail!("Нельзя заменить папку или специальный файл: {}", rel.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            let rel_text = import_rel_display(&rel);
+
+            // Write-ahead step: snapshot + manifest record before touching the target.
+            let previous = if existed {
+                let previous_path = journal_dir.join(format!("{position}.bak"));
+                fs::copy(&out_path, &previous_path)?;
+                if let Some(project_dir) = project_dir {
+                    BackupManager::snapshot_file(project_dir, &canonical_root, &rel_text)?;
+                }
+                Some(previous_path)
+            } else {
+                if let Some(project_dir) = project_dir {
+                    BackupManager::record_added_file(project_dir, &canonical_root, &rel_text)?;
+                }
+                None
+            };
+            rollback.push(ImportRollbackEntry {
+                rel: rel.clone(),
+                existed,
+                previous,
+            });
+
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp_path = unique_import_tmp(&out_path);
+            let write_result = (|| -> anyhow::Result<()> {
+                let mut out_file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                if let Err(error) = std::io::copy(&mut entry, &mut out_file) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(error.into());
+                }
+                out_file.sync_all()?;
+                drop(out_file);
+                fs::rename(&tmp_path, &out_path)?;
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(error);
+            }
+            progress(position + 1, total);
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&journal_dir);
+            Ok(())
+        }
+        Err(error) => {
+            let rollback_errors = rollback_import_entries(&canonical_root, &rollback, project_dir);
+            let _ = fs::remove_dir_all(&journal_dir);
+            if rollback_errors.is_empty() {
+                Err(error)
+            } else {
+                Err(anyhow::anyhow!(
+                    "{error}; откат выполнен не полностью: {}",
+                    rollback_errors.join("; ")
+                ))
+            }
+        }
+    }
+}
+
 fn handle_init(state: &AppState) -> Value {
     let settings = state.settings.lock().expect("settings lock").clone();
     let presets = built_in_presets(&state.paths.models_dir);
@@ -1797,7 +2396,7 @@ fn handle_init(state: &AppState) -> Value {
 
     json!({
         "version": format!("{}-rust", env!("CARGO_PKG_VERSION")),
-        "settings": settings,
+        "settings": settings.frontend_json(),
         "presets": presets,
         "providers": providers,
         "saved_keys": saved_keys,
@@ -1838,6 +2437,9 @@ fn handle_set_api_key(state: &AppState, args: &[Value]) -> Value {
     let provider = arg_str(args, 0).unwrap_or_default();
     let key = arg_str(args, 1).unwrap_or_default();
     let remember = arg_bool(args, 2, true);
+    if !built_in_providers().iter().any(|p| p.id == provider) {
+        return json!({ "ok": false, "error": "Неизвестный облачный провайдер" });
+    }
     let mut st = state.settings.lock().expect("settings lock");
     let saved = if remember && !key.trim().is_empty() {
         st.cloud_keys.insert(provider, key.trim().to_string());
@@ -1853,13 +2455,103 @@ fn handle_set_api_key(state: &AppState, args: &[Value]) -> Value {
     json!({ "ok": true, "saved": saved })
 }
 
+fn cloud_endpoint_identity(url: &str) -> Option<(String, String, Option<u16>)> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some((parsed.scheme().to_string(), host, parsed.port_or_known_default()))
+}
+
+pub(crate) fn validate_cloud_endpoint_url(base_url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(base_url.trim())
+        .map_err(|_| "Некорректный Endpoint URL облачного API".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Endpoint URL должен быть http/https-адресом без логина и пароля".into());
+    }
+    Ok(())
+}
+
+/// A saved key may only be sent to the scheme/host/port of its built-in provider.
+/// A custom endpoint remains usable, but it must receive an explicitly entered key.
+fn saved_key_allowed_for_endpoint(provider: &str, base_url: &str) -> bool {
+    let Some(provider_config) = built_in_providers().into_iter().find(|p| p.id == provider) else {
+        return false;
+    };
+    let (Some(saved), Some(candidate)) = (
+        cloud_endpoint_identity(&provider_config.base_url),
+        cloud_endpoint_identity(base_url),
+    ) else {
+        return false;
+    };
+    saved == candidate
+}
+
+pub(crate) fn validate_saved_key_binding(
+    settings: &Settings,
+    provider: &str,
+    base_url: &str,
+    explicit_key: &str,
+) -> Result<(), String> {
+    if !explicit_key.trim().is_empty() {
+        return Ok(());
+    }
+    let has_saved_key = settings
+        .cloud_keys
+        .get(provider)
+        .is_some_and(|key| !key.trim().is_empty());
+    if !has_saved_key || saved_key_allowed_for_endpoint(provider, base_url) {
+        return Ok(());
+    }
+    Err(format!(
+        "Сохранённый ключ провайдера «{provider}» нельзя отправлять на произвольный Endpoint. \
+         Укажите стандартный адрес провайдера или введите ключ вручную для этого адреса."
+    ))
+}
+
+/// Mirror the cloud part of pipeline::resolve_llm_endpoint so a caller cannot
+/// make the pipeline send a saved key to an arbitrary base_url supplied in opts.
+fn validate_pipeline_cloud_binding(state: &AppState, opts: &Value) -> Result<(), String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let mode = opts
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or(&settings.mode);
+    if mode != "cloud" {
+        return Ok(());
+    }
+    let provider = opts
+        .get("cloud_provider")
+        .and_then(Value::as_str)
+        .unwrap_or(&settings.cloud_provider);
+    let base_url = opts
+        .get("cloud_base_url")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&settings.cloud_base_url);
+    validate_cloud_endpoint_url(base_url)?;
+    let explicit_key = opts
+        .get("api_key")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    validate_saved_key_binding(&settings, provider, base_url, explicit_key)
+}
+
 async fn handle_test_cloud(state: &AppState, args: &[Value]) -> Value {
     let provider_id = arg_str(args, 0).unwrap_or_default();
     let base_url = arg_str(args, 1).unwrap_or_default();
     let model = arg_str(args, 2).unwrap_or_default();
     let mut key = arg_str(args, 3).unwrap_or_default();
+    if let Err(error) = validate_cloud_endpoint_url(&base_url) {
+        return json!({ "ok": false, "error": error });
+    }
     if key.trim().is_empty() {
         let st = state.settings.lock().expect("settings lock");
+        if let Err(error) = validate_saved_key_binding(&st, &provider_id, &base_url, &key) {
+            return json!({ "ok": false, "error": error });
+        }
         key = st.cloud_keys.get(&provider_id).cloned().unwrap_or_default();
     }
     let ep = LlmEndpoint {
@@ -1877,8 +2569,14 @@ async fn handle_list_models(state: &AppState, args: &[Value]) -> Value {
     let provider_id = arg_str(args, 0).unwrap_or_default();
     let base_url = arg_str(args, 1).unwrap_or_default();
     let mut key = arg_str(args, 2).unwrap_or_default();
+    if let Err(error) = validate_cloud_endpoint_url(&base_url) {
+        return json!({ "ok": false, "error": error });
+    }
     if key.trim().is_empty() {
         let st = state.settings.lock().expect("settings lock");
+        if let Err(error) = validate_saved_key_binding(&st, &provider_id, &base_url, &key) {
+            return json!({ "ok": false, "error": error });
+        }
         key = st.cloud_keys.get(&provider_id).cloned().unwrap_or_default();
     }
     match state.llm_client.list_models(&base_url, &key).await {
@@ -2582,13 +3280,22 @@ fn handle_download_machine(app: AppHandle, state: &AppState) -> Value {
 }
 
 pub(crate) async fn handle_overlay_start(state: &AppState) -> Value {
-    state.cancel_flag.store(false, Ordering::SeqCst);
     let st = state.settings.lock().expect("settings lock").clone();
     let effective_mode = if st.live_mode == "auto" {
         st.mode.as_str()
     } else {
         st.live_mode.as_str()
     };
+    if effective_mode == "cloud" {
+        if let Err(error) = validate_cloud_endpoint_url(&st.cloud_base_url) {
+            return json!({ "ok": false, "error": error });
+        }
+        if let Err(error) =
+            validate_saved_key_binding(&st, &st.cloud_provider, &st.cloud_base_url, "")
+        {
+            return json!({ "ok": false, "error": error });
+        }
+    }
 
     let translator: LiveTranslateFn = if effective_mode == "machine" {
         let mt = match OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir) {
@@ -2692,37 +3399,53 @@ fn handle_play_game(args: &[Value]) -> Value {
     if !path.is_dir() {
         return json!({ "ok": false, "error": "Папка игры не найдена" });
     }
+    let game_root = match path.canonicalize() {
+        Ok(root) => root,
+        Err(_) => return json!({ "ok": false, "error": "Папка игры недоступна" }),
+    };
     // Prefer the main game executable: the one matching the game folder name.
-    let folder_name = path
+    let folder_name = game_root
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if let Ok(entries) = fs::read_dir(&path) {
-        let candidates: Vec<PathBuf> = entries
+    if let Ok(entries) = fs::read_dir(&game_root) {
+        let candidates: Vec<(PathBuf, PathBuf)> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
                 p.is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("exe")
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
                     && {
                         let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
                         !n.contains("unins") && !n.contains("crash") && !n.contains("setup")
                     }
             })
+            .filter_map(|p| {
+                let canonical = p.canonicalize().ok()?;
+                // The executable must still be a regular file directly inside the
+                // canonical game directory, not a link elsewhere.
+                if canonical.is_file() && canonical.parent() == Some(game_root.as_path()) {
+                    Some((p, canonical))
+                } else {
+                    None
+                }
+            })
             .collect();
         let ordered = candidates
             .iter()
-            .filter(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() == Some(folder_name.as_str()))
-            .chain(candidates.iter().filter(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() != Some(folder_name.as_str())))
+            .filter(|(_, canonical)| canonical.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() == Some(folder_name.as_str()))
+            .chain(candidates.iter().filter(|(_, canonical)| canonical.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() != Some(folder_name.as_str())))
             .collect::<Vec<_>>();
-        for p in ordered {
-            if Command::new(p).current_dir(&path).spawn().is_ok() {
+        for (_, executable) in ordered {
+            if Command::new(executable).current_dir(&game_root).spawn().is_ok() {
                 return json!({ "ok": true });
             }
         }
     }
-    open_in_shell(&path.display().to_string())
+    open_in_shell(&game_root.display().to_string())
 }
 
 fn handle_models_overview(state: &AppState) -> Value {
@@ -2848,5 +3571,260 @@ mod tests {
         assert!(names.contains(&"btn_back.png"), "{names:?}");
         assert!(names.contains(&"start_idle.png"), "{names:?}");
         assert!(names.contains(&"new_game.png"), "{names:?}");
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_{tag}_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write_test_zip(zip_path: &Path, files: &[(&str, &[u8])]) {
+        let file = fs::File::create(zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in files {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn import_paths_reject_traversal_ads_devices_and_trailing_aliases() {
+        assert!(validate_import_relative(Path::new("BepInEx/plugins/Mod.dll")).is_ok());
+        for bad in ["../outside.txt", "a:stream", "CON.txt", "dir/trailing. ", "/abs.txt"] {
+            assert!(
+                validate_import_relative(Path::new(bad)).is_err(),
+                "path should be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_scripts_and_packages_are_classified_as_code() {
+        for name in [
+            "game/script.rpy",
+            "game/script.rpyc",
+            "game/plugin.py",
+            "game/plugin.gd",
+            "game/plugin.gdc",
+            "game/data.pck",
+            "game/data.pak",
+            "content/asset.uasset",
+        ] {
+            assert!(
+                has_dangerous_extension(Path::new(name)),
+                "engine-executed file should be classified as risky: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_import_snapshot_isolated_from_changes_to_original_zip() {
+        let root = unique_test_dir("import_stage");
+        let zip_path = root.join("patch.zip");
+        write_test_zip(&zip_path, &[("original.txt", b"from staged snapshot")]);
+        let (staged, plan, expected_sha) = stage_import_archive(&zip_path).unwrap();
+        assert!(plan.executables.is_empty());
+        assert_eq!(sha256_file(&staged.path).unwrap(), expected_sha);
+        let staged_dir = staged.dir.clone();
+
+        // Replacing the source path after confirmation must not change the install.
+        write_test_zip(&zip_path, &[("replacement.txt", b"swapped after staging")]);
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        install_import_archive(
+            &staged.path,
+            &game,
+            None,
+            true,
+            Some(&expected_sha),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(game.join("original.txt")).unwrap(),
+            b"from staged snapshot"
+        );
+        assert!(!game.join("replacement.txt").exists());
+        drop(staged);
+        assert!(!staged_dir.exists(), "the staging directory must be cleaned up");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_import_classifies_executables_and_requires_opt_in() {
+        let root = unique_test_dir("import_exec");
+        let zip_path = root.join("patch.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("BepInEx/plugins/Mod.dll", b"MZfake dll"),
+                ("payload.txt", b"MZ disguised executable"),
+                ("README_RUS.txt", b"localization notes"),
+                ("data.txt", b"ordinary data"),
+            ],
+        );
+        let plan = inspect_import_archive(&zip_path).unwrap();
+        assert!(plan.executables.contains(&"BepInEx/plugins/Mod.dll".to_string()));
+        assert!(plan.executables.contains(&"payload.txt".to_string()));
+        assert!(!plan.executables.contains(&"data.txt".to_string()));
+
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        let error =
+            install_import_archive(&zip_path, &game, None, false, None, |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("исполняемые"));
+        assert!(!game.join("BepInEx/plugins/Mod.dll").exists());
+        assert!(!game.join("payload.txt").exists());
+
+        // The explicit opt-in keeps the legitimate Unity/BepInEx patch flow available.
+        install_import_archive(&zip_path, &game, None, true, None, |_, _| {}).unwrap();
+        assert!(game.join("BepInEx/plugins/Mod.dll").is_file());
+        assert_eq!(fs::read(game.join("data.txt")).unwrap(), b"ordinary data");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_import_rolls_back_and_journals_each_write_before_writing() {
+        let root = unique_test_dir("import_tx");
+        let game = root.join("game");
+        let project = root.join("proj");
+        fs::create_dir_all(game.join("blocked")).unwrap();
+        fs::write(game.join("replace.txt"), b"original").unwrap();
+        let zip_path = root.join("patch.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("replace.txt", b"replacement"),
+                ("new.txt", b"brand new"),
+                ("blocked", b"cannot replace a directory"),
+            ],
+        );
+
+        let canonical_game = game.canonicalize().unwrap();
+        let mut saw_write_ahead_manifest = false;
+        let error =
+            install_import_archive(&zip_path, &game, Some(&project), true, None, |done, _| {
+                if done == 2 {
+                    let manifest =
+                        BackupManager::try_load_manifest(&project, &canonical_game).unwrap();
+                    saw_write_ahead_manifest = manifest
+                        .modified_files
+                        .iter()
+                        .any(|rel| rel == "replace.txt")
+                        && manifest
+                            .added_files
+                            .iter()
+                            .any(|rel| rel == "new.txt");
+                }
+            })
+            .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(fs::read(game.join("replace.txt")).unwrap(), b"original");
+        assert!(!game.join("new.txt").exists());
+        assert!(game.join("blocked").is_dir());
+        assert!(
+            saw_write_ahead_manifest,
+            "both paths must be in the manifest before the failing third file starts"
+        );
+
+        let manifest = BackupManager::try_load_manifest(&project, &canonical_game).unwrap();
+        assert!(manifest.modified_files.contains(&"replace.txt".to_string()));
+        assert!(
+            !manifest.added_files.contains(&"new.txt".to_string()),
+            "a rolled-back new file must not stay marked as Kotodama-created"
+        );
+        assert!(
+            BackupManager::backup_root(&project)
+                .join("files/replace.txt")
+                .is_file(),
+            "the pre-import snapshot must survive rollback for a later restore"
+        );
+
+        // Removing the obstacle lets the same archive complete after the rollback.
+        fs::remove_dir(game.join("blocked")).unwrap();
+        install_import_archive(&zip_path, &game, Some(&project), true, None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(game.join("replace.txt")).unwrap(), b"replacement");
+        assert_eq!(fs::read(game.join("new.txt")).unwrap(), b"brand new");
+        assert_eq!(fs::read(game.join("blocked")).unwrap(), b"cannot replace a directory");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_url_accepts_only_http_and_https() {
+        assert_eq!(
+            validated_http_url(" https://example.com/release ").unwrap(),
+            "https://example.com/release"
+        );
+        assert!(validated_http_url("http://example.com/help").is_ok());
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:privacy",
+            "https://user:password@example.com/",
+        ] {
+            assert!(validated_http_url(bad).is_err(), "URL should be rejected: {bad}");
+        }
+    }
+
+    #[test]
+    fn open_file_rejects_executables_and_disguised_binaries() {
+        let root = unique_test_dir("open_file");
+        fs::write(root.join("report.csv"), b"id,text\n1,hello\n").unwrap();
+        fs::write(root.join("run.bat"), b"@echo off\ncalc.exe\n").unwrap();
+        fs::write(root.join("disguised.txt"), b"MZ fake executable").unwrap();
+        assert!(validate_open_file_target(root.join("report.csv").to_str().unwrap()).is_ok());
+        assert!(validate_open_file_target(root.to_str().unwrap()).is_ok());
+        assert!(validate_open_file_target(root.join("run.bat").to_str().unwrap()).is_err());
+        assert!(validate_open_file_target(root.join("disguised.txt").to_str().unwrap()).is_err());
+        assert!(validate_open_file_target(root.join("missing.txt").to_str().unwrap()).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_api_key_is_bound_to_its_builtin_endpoint() {
+        let mut settings = Settings::default();
+        settings
+            .cloud_keys
+            .insert("deepseek".into(), "saved-secret".into());
+        assert!(saved_key_allowed_for_endpoint("deepseek", "https://api.deepseek.com/v1"));
+        assert!(saved_key_allowed_for_endpoint("deepseek", "https://api.deepseek.com/"));
+        assert!(!saved_key_allowed_for_endpoint("deepseek", "https://evil.example/v1"));
+        assert!(!saved_key_allowed_for_endpoint("deepseek", "http://api.deepseek.com/v1"));
+        assert!(!saved_key_allowed_for_endpoint("deepseek", "http://api.deepseek.com:443/v1"));
+        assert!(!saved_key_allowed_for_endpoint("deepseek", "https://api.deepseek.com:8443/v1"));
+        assert!(!saved_key_allowed_for_endpoint("unknown", "https://api.deepseek.com/v1"));
+
+        assert!(
+            validate_saved_key_binding(&settings, "deepseek", "https://api.deepseek.com/v1", "")
+                .is_ok()
+        );
+        assert!(
+            validate_saved_key_binding(&settings, "deepseek", "https://evil.example/v1", "")
+                .is_err()
+        );
+        // An explicitly entered ephemeral key can still be used with a custom endpoint.
+        assert!(
+            validate_saved_key_binding(
+                &settings,
+                "deepseek",
+                "https://evil.example/v1",
+                "new-key"
+            )
+            .is_ok()
+        );
+        assert!(validate_cloud_endpoint_url("https://api.deepseek.com/v1").is_ok());
+        assert!(validate_cloud_endpoint_url("file:///C:/secret").is_err());
     }
 }

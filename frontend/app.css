@@ -1201,6 +1201,11 @@ a.link:hover {
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.65), 0 0 20px color-mix(in srgb, var(--cyber-cyan) 20%, transparent);
 }
 
+.gcard:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
 .gcard.selected-hero {
   border-color: var(--cyber-cyan);
   box-shadow: 0 0 24px color-mix(in srgb, var(--cyber-cyan) 35%, transparent);

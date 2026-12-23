@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ort::session::Session;
@@ -17,8 +17,22 @@ const BOX_MEAN_THRESHOLD: f32 = 0.50;
 const UNCLIP_RATIO: f32 = 1.5;
 const REC_HEIGHT: i32 = 48;
 const REC_MAX_WIDTH: i32 = 4096;
+const MODEL_LOAD_RETRY_BASE: Duration = Duration::from_secs(5);
+const MODEL_LOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
-static ENGINE: OnceLock<Mutex<Option<PaddleEngine>>> = OnceLock::new();
+static ENGINE: OnceLock<Mutex<PaddleState>> = OnceLock::new();
+
+#[derive(Default)]
+struct PaddleState {
+    engine: Option<PaddleEngine>,
+    load_failure: Option<PaddleLoadFailure>,
+}
+
+struct PaddleLoadFailure {
+    message: String,
+    attempts: u32,
+    retry_at: Instant,
+}
 
 struct PaddleEngine {
     _env: Arc<ort::environment::Environment>,
@@ -83,17 +97,93 @@ fn load_engine(resources_dir: &Path) -> Result<PaddleEngine> {
     Ok(PaddleEngine { _env: env, det, rec, chars })
 }
 
+fn model_load_retry_delay(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16);
+    MODEL_LOAD_RETRY_BASE
+        .saturating_mul(1u32 << exponent)
+        .min(MODEL_LOAD_RETRY_MAX)
+}
+
+/// Load the PaddleOCR sessions once, or reuse a cached load failure until its
+/// backoff deadline. Without this, a bad/missing model made every OCR poll
+/// reload both ONNX sessions.
+fn ensure_engine(state: &mut PaddleState, resources_dir: &Path, now: Instant) -> Result<()> {
+    if state.engine.is_some() {
+        return Ok(());
+    }
+    if let Some(failure) = state.load_failure.as_ref()
+        && now < failure.retry_at
+    {
+        bail!(
+            "PaddleOCR недоступен после {} неудачных попыток загрузки: {} (следующая попытка через {} с)",
+            failure.attempts,
+            failure.message,
+            failure.retry_at.saturating_duration_since(now).as_secs()
+        );
+    }
+    let attempts = state
+        .load_failure
+        .as_ref()
+        .map_or(0, |failure| failure.attempts)
+        .saturating_add(1);
+    match load_engine(resources_dir) {
+        Ok(engine) => {
+            state.engine = Some(engine);
+            state.load_failure = None;
+            Ok(())
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            let delay = model_load_retry_delay(attempts);
+            state.load_failure = Some(PaddleLoadFailure {
+                message: message.clone(),
+                attempts,
+                retry_at: now + delay,
+            });
+            eprintln!(
+                "[kotodama-ocr] Не удалось загрузить PaddleOCR (попытка {attempts}, повтор через {} с): {message}",
+                delay.as_secs()
+            );
+            Err(anyhow!(
+                "Ошибка загрузки PaddleOCR (попытка {attempts}, повтор через {} с): {message}",
+                delay.as_secs()
+            ))
+        }
+    }
+}
+
 pub fn recognize(frame: &BgraFrame, resources_dir: &Path) -> Result<WinOcrOutput> {
+    recognize_cancellable(frame, resources_dir, &|| false)
+}
+
+/// Like [`recognize`], but checks `cancelled` before locking, before loading
+/// and between recognition boxes. A stopped live session therefore releases
+/// the shared PaddleOCR mutex much sooner when it is already running.
+pub fn recognize_cancellable(
+    frame: &BgraFrame,
+    resources_dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WinOcrOutput> {
+    if cancelled() {
+        bail!("PaddleOCR: распознавание отменено");
+    }
     let started = Instant::now();
-    let cell = ENGINE.get_or_init(|| Mutex::new(None));
+    let cell = ENGINE.get_or_init(|| Mutex::new(PaddleState::default()));
     let mut guard = cell
         .lock()
         .map_err(|_| anyhow!("Не удалось получить доступ к PaddleOCR"))?;
-    if guard.is_none() {
-        *guard = Some(load_engine(resources_dir)?);
+    if cancelled() {
+        bail!("PaddleOCR: распознавание отменено");
     }
-    let engine = guard.as_mut().expect("PaddleOCR engine was just loaded");
-    let lines = engine.recognize_lines(frame)?;
+    ensure_engine(&mut guard, resources_dir, Instant::now())?;
+    if cancelled() {
+        bail!("PaddleOCR: распознавание отменено");
+    }
+    let engine = guard
+        .engine
+        .as_mut()
+        .expect("PaddleOCR engine was just loaded");
+    let lines = engine.recognize_lines_cancellable(frame, cancelled)?;
     if lines.is_empty() {
         bail!("PaddleOCR не нашёл текст на кадре");
     }
@@ -105,16 +195,32 @@ pub fn recognize(frame: &BgraFrame, resources_dir: &Path) -> Result<WinOcrOutput
 }
 
 impl PaddleEngine {
-    fn recognize_lines(&mut self, frame: &BgraFrame) -> Result<Vec<String>> {
+    fn recognize_lines_cancellable(
+        &mut self,
+        frame: &BgraFrame,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>> {
+        if cancelled() {
+            bail!("PaddleOCR: распознавание отменено");
+        }
         let mut boxes = self.detect(frame)?;
+        if cancelled() {
+            bail!("PaddleOCR: распознавание отменено");
+        }
         boxes.sort_by_key(|b| (b.top, b.left));
         let mut lines = Vec::new();
         for rect in boxes {
-            if let Ok(text) = self.recognize_line(frame, rect) {
-                let text = text.trim();
-                if !text.is_empty() {
-                    lines.push(text.to_string());
-                }
+            if cancelled() {
+                bail!("PaddleOCR: распознавание отменено");
+            }
+            // A failed box must fail the whole frame: returning partial text
+            // here would hide the error and prevent the Windows OCR fallback.
+            let text = self
+                .recognize_line(frame, rect)
+                .with_context(|| format!("PaddleOCR: не удалось распознать строку {rect:?}"))?;
+            let text = text.trim();
+            if !text.is_empty() {
+                lines.push(text.to_string());
             }
         }
         Ok(lines)
@@ -195,6 +301,12 @@ impl PaddleEngine {
         }
         let steps = dims[1];
         let classes = dims[2];
+        if !dictionary_matches_classes(self.chars.len(), classes) {
+            bail!(
+                "Размер словаря PaddleOCR ({}) не совпадает с числом классов recognition-модели ({classes})",
+                self.chars.len()
+            );
+        }
         let probabilities = data.to_vec();
         drop(outputs);
         if probabilities.len() < steps * classes {
@@ -222,6 +334,10 @@ impl PaddleEngine {
         }
         Ok(text)
     }
+}
+
+fn dictionary_matches_classes(dictionary_size: usize, model_classes: usize) -> bool {
+    dictionary_size == model_classes
 }
 
 struct Component {
@@ -438,5 +554,68 @@ mod tests {
         assert!(!same_text_line(first, second));
         let merged = merge_same_line(vec![first, second]);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn model_load_retry_delay_is_exponential_and_capped() {
+        assert_eq!(model_load_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(model_load_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(model_load_retry_delay(3), Duration::from_secs(20));
+        assert_eq!(model_load_retry_delay(4), Duration::from_secs(40));
+        assert_eq!(model_load_retry_delay(5), Duration::from_secs(80));
+        assert_eq!(model_load_retry_delay(6), Duration::from_secs(160));
+        assert_eq!(model_load_retry_delay(7), Duration::from_secs(300));
+        assert_eq!(model_load_retry_delay(100), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn dictionary_size_must_match_recognition_class_count() {
+        assert!(dictionary_matches_classes(438, 438));
+        assert!(!dictionary_matches_classes(438, 437));
+        assert!(!dictionary_matches_classes(438, 439));
+        assert!(!dictionary_matches_classes(0, 1));
+    }
+
+    #[test]
+    fn failed_model_load_is_cached_until_backoff_expires() {
+        let missing = std::env::temp_dir().join("kotodama-ocr-missing-models-backoff-test");
+        let mut state = PaddleState::default();
+        let first = Instant::now();
+
+        assert!(ensure_engine(&mut state, &missing, first).is_err());
+        assert!(state.engine.is_none());
+        let failure = state.load_failure.as_ref().expect("load failure recorded");
+        assert_eq!(failure.attempts, 1);
+        assert_eq!(failure.retry_at, first + Duration::from_secs(5));
+
+        // While the delay has not elapsed, no second load is attempted.
+        assert!(ensure_engine(&mut state, &missing, first + Duration::from_millis(100)).is_err());
+        let failure = state.load_failure.as_ref().expect("load failure cached");
+        assert_eq!(failure.attempts, 1);
+        assert_eq!(failure.retry_at, first + Duration::from_secs(5));
+
+        // At the deadline the load is retried and the failure count grows.
+        let second_attempt = first + Duration::from_secs(5) + Duration::from_millis(1);
+        assert!(ensure_engine(&mut state, &missing, second_attempt).is_err());
+        let failure = state.load_failure.as_ref().expect("second failure recorded");
+        assert_eq!(failure.attempts, 2);
+        assert_eq!(failure.retry_at, second_attempt + Duration::from_secs(10));
+        assert!(state.engine.is_none());
+    }
+
+    #[test]
+    fn already_cancelled_recognition_returns_before_touching_the_engine() {
+        let frame = BgraFrame {
+            width: 0,
+            height: 0,
+            bytes: Vec::new(),
+        };
+        let result = recognize_cancellable(
+            &frame,
+            Path::new("kotodama-ocr-cancelled-test-missing-resources"),
+            &|| true,
+        );
+        let error = result.expect_err("cancelled recognition must not run");
+        assert!(format!("{error:#}").contains("отменено"));
     }
 }
