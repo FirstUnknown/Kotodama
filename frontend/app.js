@@ -925,6 +925,22 @@ function bindUi() {
     const r = await api().overlay_autostart(e.target.checked);
     if (!r.ok) { toast(r.error, true); e.target.checked = !e.target.checked; }
   });
+  const liveHotkeysSave = $("#liveHotkeysSave");
+  if (liveHotkeysSave) liveHotkeysSave.addEventListener("click", async () => {
+    liveHotkeysSave.disabled = true;
+    try { await saveLiveHotkeys(); } finally { liveHotkeysSave.disabled = false; }
+  });
+  const liveHotkeysReset = $("#liveHotkeysReset");
+  if (liveHotkeysReset) liveHotkeysReset.addEventListener("click", async () => {
+    liveHotkeysReset.disabled = true;
+    try {
+      await saveLiveHotkeys({ toggle: "Alt+T", now: "Alt+Y", region: "Alt+R" });
+    } finally { liveHotkeysReset.disabled = false; }
+  });
+  ["#liveHotkeyToggle", "#liveHotkeyNow", "#liveHotkeyRegion"].forEach((selector) => {
+    const el = $(selector);
+    if (el) el.addEventListener("input", () => { S.liveHotkeysDirty = true; });
+  });
   $("#liveOcrInstall").addEventListener("click", async () => {
     const r = await api().overlay_install_ocr();
     toast(r.ok ? "Идёт установка в окне PowerShell — дождитесь «Готово» и нажмите «Проверить снова»" : r.error, !r.ok);
@@ -3503,7 +3519,7 @@ async function refreshLive() {
   $("#liveHero").classList.toggle("on", on);
   let title = "Живой перевод выключен", sub = "Включите один раз — дальше перевод сам появляется в играх, пока работает значок в трее.";
   if (!st.windows) { title = "Только для Windows"; sub = "Живой перевод использует распознавание текста Windows."; }
-  else if (on && st.paused) { title = "Перевод скрыт"; sub = "Нажмите Alt+T в игре или «Показать перевод»."; }
+  else if (on && st.paused) { title = "Перевод скрыт"; sub = `Нажмите ${(st.settings && st.settings.live_hotkey_toggle) || "Alt+T"} в игре или «Показать перевод».`; }
   else if (on && st.ocr && st.ocr.starting) { title = "Запускается…"; sub = "Готовлю распознавание текста."; }
   else if (on && st.ocr && !st.ocr.ok && st.ocr.code) { title = "Не хватает распознавания текста"; sub = "Без него перевод не появится — см. ниже."; }
   else if (on && st.game) { title = "Переводит"; sub = "Перевод появляется поверх игры, как только текст перестаёт печататься."; }
@@ -3521,7 +3537,7 @@ async function refreshLive() {
   if (g) {
     $("#liveGame").textContent = (st.game ? "Сейчас: " : "Последняя игра: ") + g.title;
     $("#liveNow .live-dot").classList.toggle("on", !!st.game);
-    $("#liveReason").textContent = (g.reason || "") + (g.region ? " · выбрана область текста (Alt+R — выбрать заново)" : "");
+    $("#liveReason").textContent = (g.reason || "") + (g.region ? ` · выбрана область текста (${(st.settings && st.settings.live_hotkey_region) || "Alt+R"} — выбрать заново)` : "");
     $("#livePauseTxt").textContent = st.paused ? "Показать перевод" : "Скрыть перевод";
     $("#liveRegionClear").classList.toggle("hidden", !g.region);
     const info = [];
@@ -3538,7 +3554,11 @@ async function refreshLive() {
     $("#liveInfo").textContent = info.join(" · ");
   }
   const busy = on ? (st.busy_hotkeys || []) : [];
-  const keyNames = { toggle: "Alt+T", now: "Alt+Y", region: "Alt+R" };
+  const keyNames = {
+    toggle: (st.settings && st.settings.live_hotkey_toggle) || "Alt+T",
+    now: (st.settings && st.settings.live_hotkey_now) || "Alt+Y",
+    region: (st.settings && st.settings.live_hotkey_region) || "Alt+R",
+  };
   $("#liveKeysBusy").classList.toggle("hidden", !busy.length);
   if (busy.length) {
     $("#liveKeysBusy").textContent = `${busy.map((k) => keyNames[k] || k).join(", ")} ${busy.length > 1 ? "заняты" : "занята"} ` +
@@ -3604,6 +3624,16 @@ function renderLiveSettings() {
   $("#livePlate").style.background = `rgba(14,16,24,${op})`;
   $("#liveAutostart").checked = !!st.autostart;
   $("#liveDeep").checked = cfg.live_deep !== false;
+  const hotkeyFields = [
+    ["#liveHotkeyToggle", "live_hotkey_toggle", "Alt+T"],
+    ["#liveHotkeyNow", "live_hotkey_now", "Alt+Y"],
+    ["#liveHotkeyRegion", "live_hotkey_region", "Alt+R"],
+  ];
+  for (const [selector, key, fallback] of hotkeyFields) {
+    const el = $(selector);
+    if (el && document.activeElement !== el && !S.liveHotkeysDirty) el.value = cfg[key] || fallback;
+  }
+  if ($("#liveGameToggleHint")) $("#liveGameToggleHint").textContent = cfg.live_hotkey_toggle || "Alt+T";
   const list = (items, key) => items.length ? items.map((p) => `<div class="folder-item"><span class="mono small">${esc(p)}</span>
     <button class="icon-btn sm" data-rm-live="${key}" data-path="${esc(p)}" title="Убрать">${icon("x")}</button></div>`).join("")
     : '<span class="muted small">Пусто.</span>';
@@ -3616,6 +3646,47 @@ function renderLiveSettings() {
     cfg[key] = next;
     renderLiveSettings();
   }));
+}
+
+function applyLiveHotkeyValues(values) {
+  const fields = {
+    toggle: ["#liveHotkeyToggle", "live_hotkey_toggle"],
+    now: ["#liveHotkeyNow", "live_hotkey_now"],
+    region: ["#liveHotkeyRegion", "live_hotkey_region"],
+  };
+  for (const action of Object.keys(fields)) {
+    const [selector, key] = fields[action];
+    const el = $(selector);
+    if (el && values[action]) el.value = values[action];
+    if (S.liveSt && S.liveSt.settings && values[action]) S.liveSt.settings[key] = values[action];
+    if (S.init && S.init.settings && values[action]) S.init.settings[key] = values[action];
+  }
+  if ($("#liveGameToggleHint") && values.toggle) $("#liveGameToggleHint").textContent = values.toggle;
+}
+
+async function saveLiveHotkeys(values = null) {
+  const msg = $("#liveHotkeysMsg");
+  const payload = values || {
+    toggle: ($("#liveHotkeyToggle") && $("#liveHotkeyToggle").value || "").trim(),
+    now: ($("#liveHotkeyNow") && $("#liveHotkeyNow").value || "").trim(),
+    region: ($("#liveHotkeyRegion") && $("#liveHotkeyRegion").value || "").trim(),
+  };
+  try {
+    const r = await api().overlay_hotkeys_set(payload);
+    if (!r || !r.ok) throw new Error((r && r.error) || "Не удалось сохранить сочетания клавиш");
+    const canonical = r.hotkeys || payload;
+    applyLiveHotkeyValues(canonical);
+    S.liveHotkeysDirty = false;
+    if (msg) msg.textContent = r.restarted ? "Сохранено. Живой перевод перезапущен." : "Сохранено.";
+    toast("Сочетания горячих клавиш сохранены" + (r.restarted ? " — живой перевод перезапущен." : "."));
+    if (S.liveSt && S.liveSt.running) await refreshLive();
+    return true;
+  } catch (err) {
+    const text = err && err.message ? err.message : String(err);
+    if (msg) msg.textContent = "Не удалось сохранить: " + text;
+    toast("Не удалось сохранить сочетания клавиш: " + text, true);
+    return false;
+  }
 }
 
 /* ---------------- установка архива ---------------- */

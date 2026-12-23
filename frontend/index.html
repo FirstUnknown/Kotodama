@@ -1001,13 +1001,31 @@
 
       <details class="card live-details">
         <summary>Горячие клавиши</summary>
-        <div class="keys">
-          <div><kbd>Alt</kbd>+<kbd>T</kbd><span>показать или скрыть перевод</span></div>
-          <div><kbd>Alt</kbd>+<kbd>Y</kbd><span>перевести сейчас, не дожидаясь, пока текст допечатается</span></div>
-          <div><kbd>Alt</kbd>+<kbd>R</kbd><span>обвести мышью область с текстом (например, только окно диалогов) — запомнится для этой игры</span></div>
+        <div class="keys live-hotkeys">
+          <div class="hotkey-row">
+            <input class="hotkey-input" id="liveHotkeyToggle" data-hotkey-action="toggle" type="text" value="Alt+T" spellcheck="false" autocomplete="off" aria-label="Сочетание для показа или скрытия перевода">
+            <span class="hotkey-desc">показать или скрыть перевод</span>
+          </div>
+          <div class="hotkey-row">
+            <input class="hotkey-input" id="liveHotkeyNow" data-hotkey-action="now" type="text" value="Alt+Y" spellcheck="false" autocomplete="off" aria-label="Сочетание для немедленного перевода">
+            <span class="hotkey-desc">перевести сейчас, не дожидаясь, пока текст допечатается</span>
+          </div>
+          <div class="hotkey-row">
+            <input class="hotkey-input" id="liveHotkeyRegion" data-hotkey-action="region" type="text" value="Alt+R" spellcheck="false" autocomplete="off" aria-label="Сочетание для выбора области перевода">
+            <span class="hotkey-desc">обвести мышью область с текстом (например, только окно диалогов) — запомнится для этой игры</span>
+          </div>
         </div>
+        <div class="row gap wrap live-hotkeys-actions">
+          <button type="button" class="btn sm" id="liveHotkeysSave">Сохранить клавиши</button>
+          <button type="button" class="btn ghost sm" id="liveHotkeysReset">Сбросить</button>
+          <span class="muted small" id="liveHotkeysMsg"></span>
+        </div>
+        <p class="muted small">Можно использовать Ctrl, Alt, Shift, Win, буквы A–Z, цифры 0–9, F1–F24,
+          Space, Tab, Enter, Home, End, PageUp, PageDown, Insert, Delete и стрелки. Нужен хотя бы один
+          модификатор; пример — <span class="mono">Ctrl+Shift+H</span>. Изменения применяются сразу,
+          в том числе к работающему живому переводу.</p>
         <p class="muted small">Клавиши работают только пока на экране игра — в остальных программах сочетания
-          не перехватываются. В играх, русифицированных программой, Alt+T остаётся за игрой: там он переключает
+          не перехватываются. В играх, русифицированных программой, <span id="liveGameToggleHint">Alt+T</span> остаётся за игрой: там он переключает
           её собственный перевод и оригинал. Игра в окне не распозналась сама — пункт «Переводить окно…» в меню значка в трее
           или кнопка выше.</p>
         <p class="muted small warn-text hidden" id="liveKeysBusy"></p>

@@ -15,6 +15,7 @@ use kotodama_engines::{detect_game, extract_entries, EngineKind};
 use kotodama_llm::{build_styles_prompt, build_translation_system_prompt, AgeRating, LlmEndpoint};
 use kotodama_mt::{check_opus_mt_status, opus_mt_onnx_specs, OpusMtTranslator};
 use kotodama_ocr::{check_ocr_assets, LiveTranslateFn};
+use kotodama_ocr::overlay::{Hotkey, DEFAULT_HOTKEYS};
 use kotodama_tm::TranslationMemory;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
@@ -308,6 +309,34 @@ pub async fn api_dispatch(
                 .live_overlay
                 .update_visual_prefs(st.live_opacity, st.live_font_scale);
             res
+        }
+        "overlay_hotkeys_set" => {
+            let patch = args.first().cloned().unwrap_or(Value::Null);
+            match set_overlay_hotkeys(&state, &patch) {
+                Ok(mut out) => {
+                    let running = state
+                        .live_overlay
+                        .snapshot
+                        .lock()
+                        .map(|s| s.running)
+                        .unwrap_or(false);
+                    out["restarted"] = json!(false);
+                    if running {
+                        let restarted = handle_overlay_start(&state).await;
+                        if restarted.get("ok").and_then(Value::as_bool) == Some(true) {
+                            out["restarted"] = json!(true);
+                        } else {
+                            out["ok"] = json!(false);
+                            out["error"] = json!(format!(
+                                "Клавиши сохранены, но живой перевод не перезапустился: {}",
+                                restarted.get("error").and_then(Value::as_str).unwrap_or("неизвестная ошибка")
+                            ));
+                        }
+                    }
+                    out
+                }
+                Err(err) => json!({ "ok": false, "error": err }),
+            }
         }
         "overlay_autostart" => {
             let enabled = arg_bool(&args, 0, false);
@@ -2575,8 +2604,70 @@ pub(crate) async fn handle_overlay_start(state: &AppState) -> Value {
 
     state
         .live_overlay
-        .start(st.live_interval, st.live_opacity, st.live_font_scale, translator);
+        .start(
+            st.live_interval,
+            st.live_opacity,
+            st.live_font_scale,
+            translator,
+            live_hotkeys_from_settings(&st),
+        );
     json!({ "ok": true })
+}
+
+fn live_hotkeys_from_settings(st: &Settings) -> [Hotkey; 3] {
+    let configured = [
+        st.live_hotkey_toggle.as_str(),
+        st.live_hotkey_now.as_str(),
+        st.live_hotkey_region.as_str(),
+    ];
+    let mut out = DEFAULT_HOTKEYS;
+    for (slot, value) in out.iter_mut().zip(configured) {
+        if let Ok(parsed) = Hotkey::parse(value) {
+            *slot = parsed;
+        }
+    }
+    out
+}
+
+fn set_overlay_hotkeys(state: &AppState, patch: &Value) -> Result<Value, String> {
+    let mut st = state.settings.lock().map_err(|_| "Не удалось получить настройки".to_string())?;
+    let actions = ["toggle", "now", "region"];
+    let mut labels = [
+        st.live_hotkey_toggle.clone(),
+        st.live_hotkey_now.clone(),
+        st.live_hotkey_region.clone(),
+    ];
+    for (i, action) in actions.iter().enumerate() {
+        if let Some(value) = patch
+            .get(*action)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            labels[i] = value.to_string();
+        }
+    }
+    let mut specs = DEFAULT_HOTKEYS;
+    for i in 0..3 {
+        specs[i] = Hotkey::parse(&labels[i])?;
+        labels[i] = specs[i].label();
+    }
+    if specs[0] == specs[1] || specs[0] == specs[2] || specs[1] == specs[2] {
+        return Err("Одно и то же сочетание назначено нескольким действиям. Выберите разные.".into());
+    }
+    st.live_hotkey_toggle = labels[0].clone();
+    st.live_hotkey_now = labels[1].clone();
+    st.live_hotkey_region = labels[2].clone();
+    st.save(&state.paths.settings_path())
+        .map_err(|e| format!("Не удалось сохранить сочетания клавиш: {e}"))?;
+    Ok(json!({
+        "ok": true,
+        "hotkeys": {
+            "toggle": labels[0],
+            "now": labels[1],
+            "region": labels[2],
+        }
+    }))
 }
 
 fn handle_play_game(args: &[Value]) -> Value {

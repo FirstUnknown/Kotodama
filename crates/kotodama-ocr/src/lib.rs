@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::capture::{capture_window_bgra, frame_diff_ratio, get_foreground_window_info};
-use crate::overlay::{OverlayVisualState, Win32OverlayHandle};
+use crate::overlay::{Hotkey, OverlayVisualState, Win32OverlayHandle};
 use crate::win_ocr::{check_english_ocr_available, recognize_bgra_frame};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,7 +135,14 @@ impl LiveOverlayController {
         }
     }
 
-    pub fn start(&self, interval_sec: f64, opacity: f64, font_scale: f64, translator: LiveTranslateFn) {
+    pub fn start(
+        &self,
+        interval_sec: f64,
+        opacity: f64,
+        font_scale: f64,
+        translator: LiveTranslateFn,
+        hotkeys: [Hotkey; 3],
+    ) {
         self.stop();
         let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.stop_flag.lock() {
@@ -190,6 +197,7 @@ impl LiveOverlayController {
                 }
                 _ => {}
             }),
+            hotkeys,
         );
         hwnd_cell.store(handle.hwnd_raw, Ordering::SeqCst);
 

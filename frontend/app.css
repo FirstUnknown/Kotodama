@@ -5263,3 +5263,45 @@ button.theme-card {
   line-height: 1.4;
   color: var(--muted);
 }
+
+/* Live translation: editable hotkeys */
+.live-hotkeys {
+  display: grid;
+  gap: 8px;
+}
+
+.live-hotkeys .hotkey-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.live-hotkeys .hotkey-input {
+  flex: 0 1 190px;
+  min-width: 150px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-bright, var(--text));
+  font: 600 12px var(--mono);
+  outline: none;
+}
+
+.live-hotkeys .hotkey-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.live-hotkeys .hotkey-desc {
+  flex: 1 1 260px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.live-hotkeys-actions {
+  margin: 0 16px 16px;
+  align-items: center;
+}

@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MoveWindow,
@@ -26,6 +26,116 @@ const WM_KOTO_CLOSE: u32 = WM_APP + 2;
 const HK_TOGGLE: i32 = 1;
 const HK_NOW: i32 = 2;
 const HK_REGION: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hotkey {
+    pub modifiers: u32,
+    pub key: u32,
+}
+
+impl Hotkey {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = text.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let Some((&key_part, modifier_parts)) = parts.split_last() else {
+            return Err("Введите сочетание клавиш, например Alt+T".into());
+        };
+        let key = key_virtual_code(key_part)
+            .ok_or_else(|| format!("Клавиша «{key_part}» не поддерживается. Используйте A–Z, 0–9 или F1–F24."))?;
+        let mut modifiers = 0u32;
+        for part in modifier_parts {
+            let bit = match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => 0x0002,
+                "alt" => 0x0001,
+                "shift" => 0x0004,
+                "win" | "windows" | "super" => 0x0008,
+                _ => return Err(format!("Неизвестный модификатор «{part}». Используйте Ctrl, Alt, Shift или Win.")),
+            };
+            modifiers |= bit;
+        }
+        if modifiers == 0 {
+            return Err("Добавьте модификатор Ctrl, Alt, Shift или Win — одиночные клавиши перехватывать нельзя.".into());
+        }
+        Ok(Self { modifiers, key })
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        for (bit, name) in [(0x0002, "Ctrl"), (0x0001, "Alt"), (0x0004, "Shift"), (0x0008, "Win")] {
+            if self.modifiers & bit != 0 {
+                parts.push(name.to_string());
+            }
+        }
+        parts.push(key_label(self.key));
+        parts.join("+")
+    }
+
+    pub fn register_modifiers(&self) -> HOT_KEY_MODIFIERS {
+        HOT_KEY_MODIFIERS(self.modifiers | MOD_NOREPEAT.0)
+    }
+}
+
+pub const DEFAULT_HOTKEYS: [Hotkey; 3] = [
+    Hotkey { modifiers: 0x0001, key: b'T' as u32 },
+    Hotkey { modifiers: 0x0001, key: b'Y' as u32 },
+    Hotkey { modifiers: 0x0001, key: b'R' as u32 },
+];
+
+fn key_virtual_code(text: &str) -> Option<u32> {
+    let upper = text.trim().to_ascii_uppercase();
+    if upper.len() == 1 {
+        let byte = upper.as_bytes()[0];
+        if byte.is_ascii_alphabetic() || byte.is_ascii_digit() {
+            return Some(byte as u32);
+        }
+    }
+    if let Some(number) = upper.strip_prefix('F')
+        && let Ok(n) = number.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + n - 1);
+    }
+    Some(match upper.as_str() {
+        "SPACE" => 0x20,
+        "TAB" => 0x09,
+        "ENTER" | "RETURN" => 0x0D,
+        "ESC" | "ESCAPE" => 0x1B,
+        "BACKSPACE" => 0x08,
+        "INSERT" => 0x2D,
+        "DELETE" => 0x2E,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" | "PGUP" => 0x21,
+        "PAGEDOWN" | "PGDN" => 0x22,
+        "UP" => 0x26,
+        "DOWN" => 0x28,
+        "LEFT" => 0x25,
+        "RIGHT" => 0x27,
+        _ => return None,
+    })
+}
+
+fn key_label(key: u32) -> String {
+    match key {
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(key).map(|c| c.to_string()).unwrap_or_default(),
+        0x70..=0x87 => format!("F{}", key - 0x70 + 1),
+        0x20 => "Space".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x08 => "Backspace".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x26 => "Up".into(),
+        0x28 => "Down".into(),
+        0x25 => "Left".into(),
+        0x27 => "Right".into(),
+        _ => format!("VK_{key:02X}"),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OverlayVisualState {
@@ -68,6 +178,7 @@ impl Win32OverlayHandle {
     pub fn spawn(
         visual: Arc<Mutex<OverlayVisualState>>,
         on_hotkey: HotkeyCallback,
+        hotkeys: [Hotkey; 3],
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, bool, Vec<String>)>();
         let ctx = Arc::new(OverlayThreadCtx { visual, on_hotkey });
@@ -113,13 +224,13 @@ impl Win32OverlayHandle {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 220, LWA_ALPHA);
 
             let mut busy = Vec::new();
-            if RegisterHotKey(hwnd, HK_TOGGLE, MOD_ALT, b'T' as u32).is_err() {
+            if RegisterHotKey(hwnd, HK_TOGGLE, hotkeys[0].register_modifiers(), hotkeys[0].key).is_err() {
                 busy.push("toggle".to_string());
             }
-            if RegisterHotKey(hwnd, HK_NOW, MOD_ALT, b'Y' as u32).is_err() {
+            if RegisterHotKey(hwnd, HK_NOW, hotkeys[1].register_modifiers(), hotkeys[1].key).is_err() {
                 busy.push("now".to_string());
             }
-            if RegisterHotKey(hwnd, HK_REGION, MOD_ALT, b'R' as u32).is_err() {
+            if RegisterHotKey(hwnd, HK_REGION, hotkeys[2].register_modifiers(), hotkeys[2].key).is_err() {
                 busy.push("region".to_string());
             }
 
@@ -292,5 +403,26 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_parser_normalizes_modifiers_and_keys() {
+        let h = Hotkey::parse(" ctrl + shift + f8 ").unwrap();
+        assert_eq!(h.label(), "Ctrl+Shift+F8");
+        assert_eq!(Hotkey::parse("Alt+T").unwrap().label(), "Alt+T");
+        assert_eq!(Hotkey::parse("win+space").unwrap().label(), "Win+Space");
+        assert_eq!(DEFAULT_HOTKEYS.map(|h| h.label()), ["Alt+T", "Alt+Y", "Alt+R"]);
+    }
+
+    #[test]
+    fn hotkey_parser_rejects_bare_or_unknown_keys() {
+        assert!(Hotkey::parse("T").is_err());
+        assert!(Hotkey::parse("Alt+Foo").is_err());
+        assert!(Hotkey::parse("Alt+Ctrl").is_err());
     }
 }
