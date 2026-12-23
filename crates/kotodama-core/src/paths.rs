@@ -310,10 +310,21 @@ fn decrypt_setting_secret(stored: &str) -> Option<String> {
 }
 
 fn backup_corrupt_settings(path: &Path) -> Option<PathBuf> {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let stamp = format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond()
+    );
     let name = format!(
         "{}.corrupt-{}.bak",
         path.file_name()?.to_string_lossy(),
-        chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+        stamp
     );
     let backup = path.with_file_name(name);
     fs::copy(path, &backup).ok().map(|_| backup)
@@ -340,6 +351,7 @@ impl Settings {
                 return Self::default();
             }
         };
+        let mut had_plaintext_keys = false;
         for value in parsed.cloud_keys.values_mut() {
             if value.starts_with(DPAPI_PREFIX) {
                 match decrypt_setting_secret(value) {
@@ -349,7 +361,12 @@ impl Settings {
                         value.clear();
                     }
                 }
+            } else if !value.is_empty() {
+                had_plaintext_keys = true;
             }
+        }
+        if had_plaintext_keys && let Err(error) = parsed.save(path) {
+            tracing::warn!("Не удалось зашифровать сохранённые API-ключи: {error}");
         }
         parsed
     }
@@ -723,7 +740,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kotodama_settings_dpapi_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -748,7 +765,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kotodama_settings_corrupt_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");

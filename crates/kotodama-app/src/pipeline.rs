@@ -42,6 +42,25 @@ fn emit(app: &AppHandle, payload: Value) {
     let _ = app.emit("backend-event", payload);
 }
 
+/// Run a synchronous, potentially slow filesystem/engine operation without
+/// occupying one of Tokio's async worker threads.
+///
+/// Tauri uses Tokio's multi-threaded scheduler, where `block_in_place` hands
+/// this worker's remaining tasks to another worker while the closure runs.
+/// Single-threaded runtimes (used by some tests) do not support that, so they
+/// keep the old inline behaviour.
+fn run_blocking_io<T>(f: impl FnOnce() -> T) -> T {
+    let on_async_worker = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
+        && tokio::task::try_id().is_some();
+    if on_async_worker {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 pub enum TranslationBackend {
     Llm {
         ep: LlmEndpoint,
@@ -497,9 +516,10 @@ pub async fn resolve_llm_endpoint(state: &AppState, opts: &Value) -> Result<LlmE
         .get("local_gpu")
         .and_then(|v| v.as_bool())
         .unwrap_or(settings.local_gpu);
-    let (model_path, model_gb) = find_gguf_model(&state.paths, &settings, preset_id)?;
+    let (model_path, model_gb) =
+        run_blocking_io(|| find_gguf_model(&state.paths, &settings, preset_id))?;
 
-    let hw = detect_hardware();
+    let hw = run_blocking_io(detect_hardware);
     let max_vram = hw.gpus.iter().map(|g| g.vram_gb).fold(0.0_f64, f64::max);
     let cfg = LlamaLaunchConfig::from_hardware(
         max_vram,
@@ -637,21 +657,21 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_else(|| state.active_styles.lock().expect("styles lock").clone());
 
-    let det = detect_game(Path::new(&game_dir));
+    let det = run_blocking_io(|| detect_game(Path::new(&game_dir)));
     if !det.ok {
         emit(&app, json!({ "type": "preview_done", "ok": false, "error": det.error }));
         return Ok(());
     }
 
     emit(&app, json!({ "type": "preview_status", "message": "Извлечение строк игры..." }));
-    let extracted = extract_entries(Path::new(&det.path), det.engine_id)?;
+    let extracted = run_blocking_io(|| extract_entries(Path::new(&det.path), det.engine_id))?;
     if extracted.is_empty() {
         emit(&app, json!({ "type": "preview_done", "ok": false, "error": "Подходящих строк для перевода не найдено." }));
         return Ok(());
     }
 
     let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, Path::new(&det.path));
-    let mut char_genders = TranslationProject::load(&proj_dir)
+    let mut char_genders = run_blocking_io(|| TranslationProject::load(&proj_dir))
         .map(|p| p.character_genders)
         .unwrap_or_default();
     let empty_rpg = HashMap::new();
@@ -678,13 +698,12 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
 
     emit(&app, json!({ "type": "preview_status", "message": "Подготовка переводчика..." }));
     let mut backend = if mode == "machine" {
-        TranslationBackend::Machine(OpusMtTranslator::load(
-            &state.paths.models_dir,
-            &state.paths.resources_dir,
-        )?)
+        TranslationBackend::Machine(run_blocking_io(|| {
+            OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir)
+        })?)
     } else {
         let ep = resolve_llm_endpoint(state, &opts).await?;
-        let glossary_pairs = Arc::new(load_glossary_pairs(&state.paths, None));
+        let glossary_pairs = Arc::new(run_blocking_io(|| load_glossary_pairs(&state.paths, None)));
         let sys_prompt = build_translation_system_prompt(&styles, state.age_rating(), &[]);
         TranslationBackend::Llm {
             ep,
@@ -693,8 +712,10 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
         }
     };
 
-    let glossary_terms = GlossaryManager::load(&state.paths.glossary_path());
-    let compiled_glossary = GlossaryManager::compile_replacements(&glossary_terms);
+    let compiled_glossary = run_blocking_io(|| {
+        let glossary_terms = GlossaryManager::load(&state.paths.glossary_path());
+        GlossaryManager::compile_replacements(&glossary_terms)
+    });
 
     let sample_items: Vec<TranslationInputItem> = sample_with_idx
         .iter()
@@ -1321,7 +1342,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         .unwrap_or_else(|| state.active_styles.lock().expect("styles lock").clone());
 
     emit(&app, json!({ "type": "stage", "id": "detect", "title": "Определение движка" }));
-    let det = detect_game(Path::new(&game_dir_str));
+    let det = run_blocking_io(|| detect_game(Path::new(&game_dir_str)));
     if !det.ok {
         bail!("{}", det.error.unwrap_or_else(|| "Игра не распознана".into()));
     }
@@ -1330,11 +1351,11 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
 
     // Recover snapshots/legacy added entries left by a previous interrupted run
     // before this run modifies more files.
-    BackupManager::reconcile_snapshots(&proj_dir, &game_path)?;
+    run_blocking_io(|| BackupManager::reconcile_snapshots(&proj_dir, &game_path))?;
 
     emit(&app, json!({ "type": "stage", "id": "prepare", "title": "Резервная копия сохранений" }));
     if backup_saves {
-        match SaveSentinel::backup_saves(&game_path) {
+        match run_blocking_io(|| SaveSentinel::backup_saves(&game_path)) {
             Ok((cnt, _)) if cnt > 0 => {
                 emit(&app, json!({ "type": "log", "message": format!("SaveSentinel: сохранено файлов: {cnt}") }));
             }
@@ -1364,14 +1385,16 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         .filter(|s: &std::collections::HashSet<String>| !s.is_empty());
 
     emit(&app, json!({ "type": "stage", "id": "extract", "title": "Извлечение текста игры" }));
-    let mut project = prepare_project_for_run(
-        &proj_dir,
-        &game_path,
-        &det,
-        target_ids.as_ref(),
-        &mode,
-        force_fresh,
-    )?;
+    let mut project = run_blocking_io(|| {
+        prepare_project_for_run(
+            &proj_dir,
+            &game_path,
+            &det,
+            target_ids.as_ref(),
+            &mode,
+            force_fresh,
+        )
+    })?;
 
     let total = project.entries.len();
     if total == 0 {
@@ -1379,20 +1402,21 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     }
 
     emit(&app, json!({ "type": "stage", "id": "translator", "title": "Запуск переводчика" }));
-    let glossary_pairs = load_glossary_pairs(&state.paths, Some(&project));
-    let target_sigs = compute_project_target_sigs(
-        &project.entries,
-        state,
-        &opts,
-        &styles,
-        &project.character_genders,
-        &glossary_pairs,
-    );
+    let glossary_pairs = run_blocking_io(|| load_glossary_pairs(&state.paths, Some(&project)));
+    let target_sigs = run_blocking_io(|| {
+        compute_project_target_sigs(
+            &project.entries,
+            state,
+            &opts,
+            &styles,
+            &project.character_genders,
+            &glossary_pairs,
+        )
+    });
     let backend = if mode == "machine" {
-        TranslationBackend::Machine(OpusMtTranslator::load(
-            &state.paths.models_dir,
-            &state.paths.resources_dir,
-        )?)
+        TranslationBackend::Machine(run_blocking_io(|| {
+            OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir)
+        })?)
     } else {
         let ep = resolve_llm_endpoint(state, &opts).await?;
         let sys_prompt = build_translation_system_prompt(&styles, state.age_rating(), &[]);
@@ -1404,11 +1428,13 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     };
 
     emit(&app, json!({ "type": "stage", "id": "translate", "title": "Перевод строк" }));
-    let glossary_terms = GlossaryManager::load(&state.paths.glossary_path());
-    let compiled_glossary = GlossaryManager::compile_replacements(&glossary_terms);
+    let compiled_glossary = run_blocking_io(|| {
+        let glossary_terms = GlossaryManager::load(&state.paths.glossary_path());
+        GlossaryManager::compile_replacements(&glossary_terms)
+    });
 
     let ns = det.engine_short.clone();
-    let tm = TranslationMemory::open(&state.paths.tm_db_path())?;
+    let tm = run_blocking_io(|| TranslationMemory::open(&state.paths.tm_db_path()))?;
     let empty_rpg_for_tm = HashMap::new();
     let all_keys: Vec<String> = project
         .entries
@@ -1424,7 +1450,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             tm_cache_key_raw(&e.source, &e.kind, &g)
         })
         .collect();
-    let tm_hits_vec = tm.get_many(&ns, &all_keys, force_fresh)?;
+    let tm_hits_vec = run_blocking_io(|| tm.get_many(&ns, &all_keys, force_fresh))?;
     let tm_hits: HashMap<String, String> = tm_hits_vec.into_iter().collect();
     drop(tm);
 
@@ -1583,7 +1609,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         src.to_string()
     }
 
-    let mut tm_write = TranslationMemory::open(&state.paths.tm_db_path())?;
+    let mut tm_write = run_blocking_io(|| TranslationMemory::open(&state.paths.tm_db_path()))?;
     let mut tm_pending: Vec<(String, String, String)> = Vec::new();
     let mut batches_since_save = 0usize;
 
@@ -1711,7 +1737,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                 if state.cancel_flag.load(Ordering::SeqCst) {
                     join_set.abort_all();
                     if !tm_pending.is_empty() {
-                        if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                        if let Err(e) = run_blocking_io(|| tm_write.put_many(&ns, &tm_pending)) {
                             tracing::warn!("TM save failed: {e}");
                             emit(
                                 &app,
@@ -1724,7 +1750,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                         }
                         tm_pending.clear();
                     }
-                    project.save(&proj_dir)?;
+                    run_blocking_io(|| project.save(&proj_dir))?;
                     emit(
                         &app,
                         json!({
@@ -1794,7 +1820,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                             batches_since_save += 1;
                             if batches_since_save >= 10 || (next_chunk >= chunks.len() && join_set.is_empty()) {
                                 if !tm_pending.is_empty() {
-                                    if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                                    if let Err(e) = run_blocking_io(|| tm_write.put_many(&ns, &tm_pending)) {
                                         tracing::warn!("TM save failed: {e}");
                                         emit(
                                             &app,
@@ -1807,7 +1833,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                     }
                                     tm_pending.clear();
                                 }
-                                if let Err(e) = project.save(&proj_dir) {
+                                if let Err(e) = run_blocking_io(|| project.save(&proj_dir)) {
                                     return Err(anyhow::anyhow!(
                                         "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
                                     ));
@@ -1880,7 +1906,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             for (c_idx, chunk) in chunks.into_iter().enumerate() {
                 if state.cancel_flag.load(Ordering::SeqCst) {
                     if !tm_pending.is_empty() {
-                        if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                        if let Err(e) = run_blocking_io(|| tm_write.put_many(&ns, &tm_pending)) {
                             tracing::warn!("TM save failed: {e}");
                             emit(
                                 &app,
@@ -1893,7 +1919,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                         }
                         tm_pending.clear();
                     }
-                    project.save(&proj_dir)?;
+                    run_blocking_io(|| project.save(&proj_dir))?;
                     emit(
                         &app,
                         json!({
@@ -1947,7 +1973,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                         batches_since_save += 1;
                         if batches_since_save >= 10 || c_idx + 1 == total_chunks {
                             if !tm_pending.is_empty() {
-                                if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+                                if let Err(e) = run_blocking_io(|| tm_write.put_many(&ns, &tm_pending)) {
                                     tracing::warn!("TM save failed: {e}");
                                     emit(
                                         &app,
@@ -1960,7 +1986,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                 }
                                 tm_pending.clear();
                             }
-                            if let Err(e) = project.save(&proj_dir) {
+                            if let Err(e) = run_blocking_io(|| project.save(&proj_dir)) {
                                 return Err(anyhow::anyhow!(
                                     "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
                                 ));
@@ -1990,7 +2016,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     // Never start writing into the game in that window; keep the accepted progress.
     if state.cancel_flag.load(Ordering::SeqCst) {
         if !tm_pending.is_empty() {
-            if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+            if let Err(e) = run_blocking_io(|| tm_write.put_many(&ns, &tm_pending)) {
                 tracing::warn!("TM save failed: {e}");
                 emit(
                     &app,
@@ -2003,7 +2029,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             }
             tm_pending.clear();
         }
-        if let Err(e) = project.save(&proj_dir) {
+        if let Err(e) = run_blocking_io(|| project.save(&proj_dir)) {
             return Err(anyhow::anyhow!(
                 "Отмена получена, но не удалось сохранить уже полученный перевод ({e}). Внедрение отменено."
             ));
@@ -2021,7 +2047,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         return Ok(());
     }
     if !tm_pending.is_empty() {
-        if let Err(e) = tm_write.put_many(&ns, &tm_pending) {
+        if let Err(e) = run_blocking_io(|| tm_write.put_many(&ns, &tm_pending)) {
             tracing::warn!("TM save failed: {e}");
             emit(
                 &app,
@@ -2033,7 +2059,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             );
         }
     }
-    if let Err(e) = project.save(&proj_dir) {
+    if let Err(e) = run_blocking_io(|| project.save(&proj_dir)) {
         return Err(anyhow::anyhow!(format!(
             "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
         )));
@@ -2049,32 +2075,34 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         }
     }
     let backup_root = BackupManager::backup_root(&proj_dir);
-    let outcome = match inject_entries(
-        &game_path,
-        det.engine_id,
-        &id_to_tr,
-        &pairs,
-        Some(&backup_root),
-        Some(&state.paths.resources_dir),
-    ) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            // Unity/Ren'Py journal each file before writing; other engines only
-            // write snapshots. Fold any such snapshots into the manifest so a
-            // partial run is still restorable.
-            if let Err(re) = BackupManager::reconcile_snapshots(&proj_dir, &game_path) {
-                return Err(anyhow::anyhow!(
-                    "Внедрение перевода не удалось: {e}. Дополнительно не удалось зафиксировать \
-                     снимки в манифесте бэкапа ({re}); снимки сохранены в backup/files, но \
-                     восстановление может быть неполным."
-                ));
+    let outcome = run_blocking_io(|| -> Result<InjectionOutcome> {
+        match inject_entries(
+            &game_path,
+            det.engine_id,
+            &id_to_tr,
+            &pairs,
+            Some(&backup_root),
+            Some(&state.paths.resources_dir),
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => {
+                // Unity/Ren'Py journal each file before writing; other engines only
+                // write snapshots. Fold any such snapshots into the manifest so a
+                // partial run is still restorable.
+                if let Err(re) = BackupManager::reconcile_snapshots(&proj_dir, &game_path) {
+                    return Err(anyhow::anyhow!(
+                        "Внедрение перевода не удалось: {e}. Дополнительно не удалось зафиксировать \
+                         снимки в манифесте бэкапа ({re}); снимки сохранены в backup/files, но \
+                         восстановление может быть неполным."
+                    ));
+                }
+                Err(e)
             }
-            return Err(e);
         }
-    };
+    })?;
     let mut post_warnings: Vec<String> = outcome.warnings.clone();
     let mut manifest_ok = true;
-    if let Err(e) = absorb_injection_outcome(&proj_dir, &game_path, &outcome) {
+    if let Err(e) = run_blocking_io(|| absorb_injection_outcome(&proj_dir, &game_path, &outcome)) {
         tracing::warn!("Backup manifest update failed: {e}");
         manifest_ok = false;
         post_warnings.push(format!("Манифест бэкапа может быть неполным: {e}"));
@@ -2110,7 +2138,9 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     emit(&app, json!({ "type": "stage", "id": "font", "title": "Шрифты" }));
     let mut font_ok = true;
     if auto_font {
-        match FontFixer::fix_with_project(&game_path, &state.paths.resources_dir, Some(&proj_dir)) {
+        match run_blocking_io(|| {
+            FontFixer::fix_with_project(&game_path, &state.paths.resources_dir, Some(&proj_dir))
+        }) {
             Ok(outcome) => {
                 let font_outcome = InjectionOutcome {
                     files_modified: outcome
@@ -2121,7 +2151,9 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                     files_added: outcome.added_files.clone(),
                     warnings: Vec::new(),
                 };
-                if let Err(e) = absorb_injection_outcome(&proj_dir, &game_path, &font_outcome) {
+                if let Err(e) =
+                    run_blocking_io(|| absorb_injection_outcome(&proj_dir, &game_path, &font_outcome))
+                {
                     font_ok = false;
                     post_warnings.push(format!("Манифест шрифтов неполный: {e}"));
                     emit(
@@ -2158,11 +2190,13 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         let urm_dst = game_path.join("game").join("0x52_URM.rpa");
         if urm_src.is_file() && !urm_dst.exists() {
             // Write-ahead: record the new path before copying the file.
-            if let Err(e) = BackupManager::record_added_file(&proj_dir, &game_path, "game/0x52_URM.rpa") {
+            if let Err(e) = run_blocking_io(|| {
+                BackupManager::record_added_file(&proj_dir, &game_path, "game/0x52_URM.rpa")
+            }) {
                 tracing::warn!("record_added_file(URM) failed: {e}");
                 post_warnings.push(format!("Не удалось зафиксировать 0x52_URM.rpa в манифесте; установка отменена: {e}"));
             } else {
-                match fs::copy(&urm_src, &urm_dst) {
+                match run_blocking_io(|| fs::copy(&urm_src, &urm_dst)) {
                     Ok(_) => {}
                     Err(e) => {
                         post_warnings.push(format!("Не удалось установить 0x52_URM.rpa: {e}"));
@@ -4049,5 +4083,16 @@ mod tests {
         assert_eq!(project.entries[0].status, "ai");
         assert_eq!(project.entries[0].params_sig, "sig-new");
         assert_eq!(done, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_io_helper_runs_borrowed_closures_on_multithread_runtime() {
+        let suffix = String::from("ok");
+        assert_eq!(run_blocking_io(|| format!("{suffix}")), "ok");
+    }
+
+    #[tokio::test]
+    async fn blocking_io_helper_falls_back_on_current_thread_runtime() {
+        assert_eq!(run_blocking_io(|| 42), 42);
     }
 }

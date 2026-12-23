@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::Local;
+use time::OffsetDateTime;
 use kotodama_engines::detect_game;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -275,7 +275,16 @@ impl SaveSentinel {
         }
         let backup_dir = game_dir.join("Kotodama_Saves_Backup");
         fs::create_dir_all(&backup_dir)?;
-        let ts = Local::now().format("%Y%m%d_%H%M%S");
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let ts = format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
         let zip_path = backup_dir.join(format!("saves_backup_{ts}.zip"));
         let file = File::create(&zip_path)?;
         let mut zip = ZipWriter::new(file);

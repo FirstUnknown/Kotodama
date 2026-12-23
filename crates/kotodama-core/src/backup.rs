@@ -3,7 +3,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -85,7 +84,7 @@ impl BackupManager {
     fn empty_manifest(game_dir: &Path) -> BackupManifest {
         BackupManifest {
             game_dir: game_dir.display().to_string(),
-            created_at: Utc::now().timestamp(),
+            created_at: time::OffsetDateTime::now_utc().unix_timestamp(),
             modified_files: Vec::new(),
             added_files: Vec::new(),
         }

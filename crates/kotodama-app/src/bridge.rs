@@ -77,6 +77,25 @@ fn arg_u64(args: &[Value], idx: usize, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// Run a synchronous, potentially slow command implementation without
+/// occupying one of Tokio's async worker threads.
+///
+/// Tauri uses Tokio's multi-threaded scheduler, where `block_in_place` hands
+/// this worker's remaining tasks to another worker while the closure runs.
+/// Single-threaded runtimes (used by some tests) do not support that, so they
+/// keep the old inline behaviour.
+fn run_blocking_io<T>(f: impl FnOnce() -> T) -> T {
+    let on_async_worker = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
+        && tokio::task::try_id().is_some();
+    if on_async_worker {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 const RUN_BUSY_ERROR: &str =
     "Другой перевод или пробный перевод уже выполняется. Дождитесь его завершения или остановите текущий запуск.";
 
@@ -137,6 +156,7 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe", "dll", "bat", "cmd", "ps1", "psm1", "psd1", "scr", "com", "msi", "msp", "cpl",
     "hta", "vbs", "vbe", "js", "jse", "wsf", "wsh", "lnk", "pif", "sys", "ocx", "drv", "reg",
     "scf", "inf", "url", "application", "appref-ms", "jnlp", "jar",
+    "msc", "chm", "docm", "xlsm", "pptm", "xll", "wll", "settingcontent-ms", "search-ms",
     // Engine-executed scripts and code-bearing packages. A localization patch can
     // inject game code through these even when it contains no PE executable.
     "rpy", "rpyc", "rpym", "rpymc", "py", "pyc", "pyo", "pyw", "gd", "gdc", "pck", "pak",
@@ -252,22 +272,27 @@ pub async fn api_dispatch(
             }
             _ => json!({ "ok": false, "error": "Неизвестное действие закрытия окна" }),
         },
-        "hardware" => serde_json::to_value(detect_hardware())
+        "hardware" => serde_json::to_value(run_blocking_io(detect_hardware))
             .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
         "detect" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            let mut res = detect_game(Path::new(&path));
-            if res.ok {
-                let mut st = state.settings.lock().expect("settings lock");
-                st.game_dir = res.path.clone();
-                let _ = st.save(&state.paths.settings_path());
-            }
+            let mut res = run_blocking_io(|| {
+                let res = detect_game(Path::new(&path));
+                if res.ok {
+                    let mut st = state.settings.lock().expect("settings lock");
+                    st.game_dir = res.path.clone();
+                    let _ = st.save(&state.paths.settings_path());
+                }
+                res
+            });
             serde_json::to_value(&mut res)
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
         }
         "update_check" => crate::updater::check_update().await,
         "update_install" => crate::updater::install_update(&app).await,
-        "save_settings" => handle_save_settings(&state, args.first().cloned().unwrap_or(Value::Null)),
+        "save_settings" => run_blocking_io(|| {
+            handle_save_settings(&state, args.first().cloned().unwrap_or(Value::Null))
+        }),
         "set_styles" => {
             let list = args
                 .first()
@@ -293,11 +318,11 @@ pub async fn api_dispatch(
             let _ = st.save(&state.paths.settings_path());
             json!({ "ok": true, "rating": parsed.as_str() })
         }
-        "set_api_key" => handle_set_api_key(&state, &args),
+        "set_api_key" => run_blocking_io(|| handle_set_api_key(&state, &args)),
         "test_cloud" => handle_test_cloud(&state, &args).await,
         "list_models" => handle_list_models(&state, &args).await,
-        "download_local" => handle_download_local(app.clone(), &state, &args),
-        "download_machine" => handle_download_machine(app.clone(), &state),
+        "download_local" => run_blocking_io(|| handle_download_local(app.clone(), &state, &args)),
+        "download_machine" => run_blocking_io(|| handle_download_machine(app.clone(), &state)),
         "cancel_task" => {
             state.cancel_flag.store(true, Ordering::SeqCst);
             unload_llama_if_unused(&state).await;
@@ -402,7 +427,7 @@ pub async fn api_dispatch(
         }
         "overlay_settings" => {
             let patch = args.first().cloned().unwrap_or(Value::Null);
-            let res = handle_save_settings(&state, patch);
+            let res = run_blocking_io(|| handle_save_settings(&state, patch));
             let st = state.settings.lock().expect("settings lock");
             state
                 .live_overlay
@@ -458,9 +483,11 @@ pub async fn api_dispatch(
             emit_event(&app, json!({ "type": "live_settings" }));
             json!({ "ok": true })
         }
-        "models_overview" => handle_models_overview(&state),
-        "models_disk_list" => handle_models_disk_list(&state),
-        "models_disk_delete" | "delete_model" => handle_models_disk_delete(&state, &args),
+        "models_overview" => run_blocking_io(|| handle_models_overview(&state)),
+        "models_disk_list" => run_blocking_io(|| handle_models_disk_list(&state)),
+        "models_disk_delete" | "delete_model" => {
+            run_blocking_io(|| handle_models_disk_delete(&state, &args))
+        }
         "library_folders" => {
             let st = state.settings.lock().expect("settings lock");
             json!(st.library_folders)
@@ -486,7 +513,7 @@ pub async fn api_dispatch(
         }
         "library_cached" => {
             let cache_path = state.paths.cache_dir.join("library.json");
-            if let Some(cached) = fs::read_to_string(&cache_path)
+            if let Some(cached) = run_blocking_io(|| fs::read_to_string(&cache_path))
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             {
@@ -514,10 +541,10 @@ pub async fn api_dispatch(
                 .unwrap_or(0);
             let cache_path = state.paths.cache_dir.join("library.json");
             if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = run_blocking_io(|| fs::create_dir_all(parent));
             }
             if let Ok(encoded) = serde_json::to_string(&json!({ "scanned_at": now, "games": &games })) {
-                let _ = fs::write(&cache_path, encoded);
+                let _ = run_blocking_io(|| fs::write(&cache_path, encoded));
             }
             json!({ "ok": true, "games": games, "scanned_at": now, "scanning": false })
         }
@@ -531,7 +558,7 @@ pub async fn api_dispatch(
             if raw_path.trim().is_empty() {
                 json!({ "ok": false })
             } else {
-                match LibraryScanner::inspect_folder(Path::new(&raw_path), true) {
+                match run_blocking_io(|| LibraryScanner::inspect_folder(Path::new(&raw_path), true)) {
                     None => json!({ "ok": false, "error": "В выбранной папке не найдены файлы игры или .exe." }),
                     Some(insp) => {
                         let mut st = state.settings.lock().expect("settings lock");
@@ -583,16 +610,17 @@ pub async fn api_dispatch(
             json!({ "ok": true })
         }
         "glossary_list" => {
-            let terms = GlossaryManager::load(&state.paths.glossary_path());
+            let terms = run_blocking_io(|| GlossaryManager::load(&state.paths.glossary_path()));
             json!({ "ok": true, "terms": terms })
         }
         "glossary_add" => {
             let src = arg_str(&args, 0).unwrap_or_default();
             let tgt = arg_str(&args, 1).unwrap_or_default();
             let cat = arg_str(&args, 2).unwrap_or_default();
-            match GlossaryManager::add(&state.paths.glossary_path(), &src, &tgt, &cat) {
+            match run_blocking_io(|| GlossaryManager::add(&state.paths.glossary_path(), &src, &tgt, &cat)) {
                 Ok(Some(term)) => {
-                    let terms = GlossaryManager::load(&state.paths.glossary_path());
+                    let terms =
+                        run_blocking_io(|| GlossaryManager::load(&state.paths.glossary_path()));
                     let id = term.id;
                     let total = terms.len();
                     json!({ "ok": true, "terms": terms, "term": term, "id": id, "total": total })
@@ -606,49 +634,54 @@ pub async fn api_dispatch(
             let src = arg_str(&args, 1).unwrap_or_default();
             let tgt = arg_str(&args, 2).unwrap_or_default();
             let cat = arg_str(&args, 3).unwrap_or_default();
-            match GlossaryManager::edit(&state.paths.glossary_path(), id, &src, &tgt, &cat) {
-                Ok(true) => json!({ "ok": true, "terms": GlossaryManager::load(&state.paths.glossary_path()) }),
+            match run_blocking_io(|| {
+                GlossaryManager::edit(&state.paths.glossary_path(), id, &src, &tgt, &cat)
+            }) {
+                Ok(true) => json!({ "ok": true, "terms": run_blocking_io(|| GlossaryManager::load(&state.paths.glossary_path())) }),
                 Ok(false) => json!({ "ok": false, "error": format!("Термин с ID {id} не найден") }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "glossary_delete" => {
             let id = arg_u64(&args, 0, 0);
-            let before = GlossaryManager::load(&state.paths.glossary_path()).len();
-            match GlossaryManager::delete(&state.paths.glossary_path(), id) {
+            let before =
+                run_blocking_io(|| GlossaryManager::load(&state.paths.glossary_path())).len();
+            match run_blocking_io(|| GlossaryManager::delete(&state.paths.glossary_path(), id)) {
                 Ok(terms) if terms.len() < before => json!({ "ok": true, "terms": terms }),
                 Ok(_) => json!({ "ok": false, "error": format!("Термин с ID {id} не найден") }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
-        "glossary_clear" => match GlossaryManager::clear(&state.paths.glossary_path()) {
+        "glossary_clear" => match run_blocking_io(|| GlossaryManager::clear(&state.paths.glossary_path())) {
             Ok(_) => json!({ "ok": true, "terms": [] }),
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         },
         "glossary_import" => {
             let content = arg_str(&args, 0).unwrap_or_default();
             let fmt = arg_str(&args, 1).unwrap_or_else(|| "csv".into());
-            match GlossaryManager::import_content(&state.paths.glossary_path(), &content, &fmt) {
+            match run_blocking_io(|| {
+                GlossaryManager::import_content(&state.paths.glossary_path(), &content, &fmt)
+            }) {
                 Ok((added, terms)) => json!({ "ok": true, "added": added, "total": terms.len(), "terms": terms }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "glossary_export" => {
             let fmt = arg_str(&args, 0).unwrap_or_else(|| "csv".into());
-            match GlossaryManager::export_content(&state.paths.glossary_path(), &fmt) {
+            match run_blocking_io(|| GlossaryManager::export_content(&state.paths.glossary_path(), &fmt)) {
                 Ok(content) => json!({ "ok": true, "content": content }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "queue_get" => {
-            let q = QueueManager::load(&state.paths.queue_path());
+            let q = run_blocking_io(|| QueueManager::load(&state.paths.queue_path()));
             json!({ "ok": true, "queue": q })
         }
         "queue_add" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let mode = arg_str(&args, 1);
             let opts = args.get(2).cloned();
-            match QueueManager::add(&state.paths.queue_path(), &path, mode.as_deref(), opts) {
+            match run_blocking_io(|| QueueManager::add(&state.paths.queue_path(), &path, mode.as_deref(), opts)) {
                 Ok((added, q)) => json!({
                     "ok": true,
                     "message": if added { "Игра добавлена в очередь" } else { "Игра уже в очереди" },
@@ -661,32 +694,32 @@ pub async fn api_dispatch(
             let path = arg_str(&args, 0).unwrap_or_default();
             let status = arg_str(&args, 1).unwrap_or_else(|| "pending".into());
             let err = arg_str(&args, 2).unwrap_or_default();
-            match QueueManager::update_status(&state.paths.queue_path(), &path, &status, &err) {
+            match run_blocking_io(|| QueueManager::update_status(&state.paths.queue_path(), &path, &status, &err)) {
                 Ok(q) => json!({ "ok": true, "queue": q }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "queue_remove" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            match QueueManager::remove(&state.paths.queue_path(), &path) {
+            match run_blocking_io(|| QueueManager::remove(&state.paths.queue_path(), &path)) {
                 Ok(q) => json!({ "ok": true, "queue": q }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
-        "queue_clear" => match QueueManager::clear(&state.paths.queue_path()) {
+        "queue_clear" => match run_blocking_io(|| QueueManager::clear(&state.paths.queue_path())) {
             Ok(q) => json!({ "ok": true, "queue": q }),
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         },
         "queue_set_shutdown" => {
             let enabled = arg_bool(&args, 0, false);
-            match QueueManager::set_shutdown(&state.paths.queue_path(), enabled) {
+            match run_blocking_io(|| QueueManager::set_shutdown(&state.paths.queue_path(), enabled)) {
                 Ok(q) => json!({ "ok": true, "queue": q }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "backup_saves" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            match SaveSentinel::backup_saves(Path::new(&path)) {
+            match run_blocking_io(|| SaveSentinel::backup_saves(Path::new(&path))) {
                 Ok((count, zip_path)) => json!({
                     "ok": true,
                     "count": count,
@@ -695,7 +728,7 @@ pub async fn api_dispatch(
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
-        "scan_lore" => {
+        "scan_lore" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let det = detect_game(Path::new(&path));
             let extracted = if det.ok {
@@ -709,8 +742,8 @@ pub async fn api_dispatch(
                 .collect();
             let terms = LoreScanner::scan_texts(&pairs);
             json!({ "ok": true, "terms": terms, "total": terms.len() })
-        }
-        "font_fix" => {
+        }),
+        "font_fix" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let det = detect_game(Path::new(&path));
             let project_path = if det.ok { det.path } else { path.clone() };
@@ -731,8 +764,8 @@ pub async fn api_dispatch(
                 }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
-        }
-        "font_restore" => {
+        }),
+        "font_restore" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let det = detect_game(Path::new(&path));
             let project_path = if det.ok { det.path } else { path.clone() };
@@ -748,8 +781,8 @@ pub async fn api_dispatch(
                 }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
-        }
-        "font_status" => {
+        }),
+        "font_status" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let p = Path::new(&path);
             let mut found: Vec<String> = Vec::new();
@@ -779,7 +812,7 @@ pub async fn api_dispatch(
                 "installed": !found.is_empty(),
                 "applied": found,
             })
-        }
+        }),
         "preview" => {
             let opts = args.first().cloned().unwrap_or(Value::Null);
             let Some(run_guard) = state.try_begin_run() else {
@@ -819,17 +852,19 @@ pub async fn api_dispatch(
         }
         "refresh_preview" => {
             let opts = args.first().cloned().unwrap_or(Value::Null);
-            build_refresh_preview(&state, &opts)
+            run_blocking_io(|| build_refresh_preview(&state, &opts))
         }
         "restore" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            match restore_game_full(&state, &path) {
+            match run_blocking_io(|| restore_game_full(&state, &path)) {
                 Ok(val) => val,
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "get_available_projects" => {
-            let list: Vec<Value> = TranslationProject::list_projects(&state.paths.projects_dir)
+            let list: Vec<Value> = run_blocking_io(|| {
+                TranslationProject::list_projects(&state.paths.projects_dir)
+            })
                 .into_iter()
                 .map(|(dir, gdir, gname, eng, cnt)| {
                     json!({
@@ -845,11 +880,11 @@ pub async fn api_dispatch(
         }
         "get_project_strings" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            studio_get_project_strings(&state, &path)
+            run_blocking_io(|| studio_get_project_strings(&state, &path))
         }
         "export_project_csv" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            studio_export_project_csv(&state, &path)
+            run_blocking_io(|| studio_export_project_csv(&state, &path))
         }
         "import_project_csv" => {
             let project_path = arg_str(&args, 0).unwrap_or_default();
@@ -857,17 +892,17 @@ pub async fn api_dispatch(
             if csv_path.trim().is_empty() {
                 csv_path = pick_file_async(&app, Some("CSV таблица"), &["csv"]).await.unwrap_or_default();
             }
-            studio_import_project_csv(&state, &project_path, &csv_path)
+            run_blocking_io(|| studio_import_project_csv(&state, &project_path, &csv_path))
         }
         "import_missed_strings" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            studio_import_missed_strings(&state, &path)
+            run_blocking_io(|| studio_import_missed_strings(&state, &path))
         }
         "save_project_string" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let raw_id = arg_str(&args, 1).unwrap_or_default();
             let tr = arg_str(&args, 2).unwrap_or_default();
-            studio_save_string(&state, &path, &raw_id, &tr)
+            run_blocking_io(|| studio_save_string(&state, &path, &raw_id, &tr))
         }
         "generate_ai_variations" => {
             let src = arg_str(&args, 0).unwrap_or_default();
@@ -875,9 +910,10 @@ pub async fn api_dispatch(
             let spk = arg_str(&args, 2).unwrap_or_default();
             let st = state.settings.lock().expect("settings lock").clone();
             if st.mode == "machine" {
-                match OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir)
-                    .and_then(|mut mt| mt.translate_line(&src))
-                {
+                match run_blocking_io(|| {
+                    OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir)
+                        .and_then(|mut mt| mt.translate_line(&src))
+                }) {
                     Ok(tr) => json!({ "ok": true, "playful": tr.clone(), "literary": tr, "live": false }),
                     Err(e) => json!({ "ok": false, "error": format!("В машинном режиме AI-варианты недоступны: {e}") }),
                 }
@@ -934,13 +970,13 @@ pub async fn api_dispatch(
                 out_var
             }
         }
-        "urm_status" => {
+        "urm_status" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let det = detect_game(Path::new(&path));
             let supported = det.ok && det.engine_id == EngineKind::RenPy;
             let installed = supported && Path::new(&det.path).join("game").join("0x52_URM.rpa").is_file();
             json!({ "ok": true, "supported": supported, "installed": installed, "enabled": installed })
-        }
+        }),
         "apply_scanned_lore" => {
             let items: Vec<(String, String, String)> = args
                 .get(1)
@@ -954,7 +990,7 @@ pub async fn api_dispatch(
                     Some((s, t, c))
                 })
                 .collect();
-            match GlossaryManager::add_many(&state.paths.glossary_path(), &items) {
+            match run_blocking_io(|| GlossaryManager::add_many(&state.paths.glossary_path(), &items)) {
                 Ok((added, _)) => json!({ "ok": true, "added": added, "message": format!("Добавлено {added} терминов в глоссарий!") }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -971,7 +1007,15 @@ pub async fn api_dispatch(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state.paths.patches_dir.clone());
             let credit = arg_bool(&args, 5, true);
-            match StandaloneExporter::export_zip(Path::new(&path), &target_dir, &author, inc_fonts, credit) {
+            match run_blocking_io(|| {
+                StandaloneExporter::export_zip(
+                    Path::new(&path),
+                    &target_dir,
+                    &author,
+                    inc_fonts,
+                    credit,
+                )
+            }) {
                 Ok(res) => serde_json::to_value(res).unwrap_or(json!({ "ok": false })),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -982,12 +1026,22 @@ pub async fn api_dispatch(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state.paths.patches_dir.clone());
             let credit = arg_bool(&args, 2, true);
-            match StandaloneExporter::export_zip(Path::new(&path), &target_dir, "First_Unknown", true, credit) {
+            match run_blocking_io(|| {
+                StandaloneExporter::export_zip(
+                    Path::new(&path),
+                    &target_dir,
+                    "First_Unknown",
+                    true,
+                    credit,
+                )
+            }) {
                 Ok(res) => serde_json::to_value(res).unwrap_or(json!({ "ok": false })),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
-        "tm_stats" => match TranslationMemory::open(&state.paths.tm_db_path()).and_then(|tm| tm.stats()) {
+        "tm_stats" => match run_blocking_io(|| {
+            TranslationMemory::open(&state.paths.tm_db_path()).and_then(|tm| tm.stats())
+        }) {
             Ok(stats) => serde_json::to_value(stats).unwrap_or(json!({ "ok": false })),
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         },
@@ -996,10 +1050,12 @@ pub async fn api_dispatch(
             let ns = arg_str(&args, 1).unwrap_or_default();
             let limit = arg_i64(&args, 2, 80);
             let offset = arg_i64(&args, 3, 0);
-            match TranslationMemory::open(&state.paths.tm_db_path()).and_then(|tm| {
-                let rows = tm.search(&q, &ns, limit, offset)?;
-                let total = tm.search_count(&q, &ns)?;
-                Ok((rows, total))
+            match run_blocking_io(|| {
+                TranslationMemory::open(&state.paths.tm_db_path()).and_then(|tm| {
+                    let rows = tm.search(&q, &ns, limit, offset)?;
+                    let total = tm.search_count(&q, &ns)?;
+                    Ok((rows, total))
+                })
             }) {
                 Ok((rows, total)) => json!({ "ok": true, "rows": rows, "total": total }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -1009,9 +1065,10 @@ pub async fn api_dispatch(
             let ns = arg_str(&args, 0).unwrap_or_default();
             let k = arg_str(&args, 1).unwrap_or_default();
             let dst = arg_str(&args, 2).unwrap_or_default();
-            match TranslationMemory::open(&state.paths.tm_db_path())
-                .and_then(|tm| tm.update_entry(&ns, &k, &dst))
-            {
+            match run_blocking_io(|| {
+                TranslationMemory::open(&state.paths.tm_db_path())
+                    .and_then(|tm| tm.update_entry(&ns, &k, &dst))
+            }) {
                 Ok(n) => json!({ "ok": true, "updated": n }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -1019,23 +1076,25 @@ pub async fn api_dispatch(
         "tm_delete" => {
             let ns = arg_str(&args, 0).unwrap_or_default();
             let k = arg_str(&args, 1).unwrap_or_default();
-            match TranslationMemory::open(&state.paths.tm_db_path())
-                .and_then(|tm| tm.delete_entry(&ns, &k))
-            {
+            match run_blocking_io(|| {
+                TranslationMemory::open(&state.paths.tm_db_path())
+                    .and_then(|tm| tm.delete_entry(&ns, &k))
+            }) {
                 Ok(n) => json!({ "ok": true, "deleted": n }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "tm_clear_namespace" => {
             let ns = arg_str(&args, 0).unwrap_or_default();
-            match TranslationMemory::open(&state.paths.tm_db_path())
-                .and_then(|tm| tm.clear_namespace(&ns))
-            {
+            match run_blocking_io(|| {
+                TranslationMemory::open(&state.paths.tm_db_path())
+                    .and_then(|tm| tm.clear_namespace(&ns))
+            }) {
                 Ok(n) => json!({ "ok": true, "deleted": n }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
-        "clear_memory" => {
+        "clear_memory" => run_blocking_io(|| {
             let clear_projects = arg_bool(&args, 0, false);
             let mut res = match TranslationMemory::open(&state.paths.tm_db_path())
                 .and_then(|tm| tm.clear_all())
@@ -1057,7 +1116,7 @@ pub async fn api_dispatch(
                 res["projects_cleared"] = Value::Bool(true);
             }
             res
-        }
+        }),
         "batch_replace_strings" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let find_text = arg_str(&args, 1).unwrap_or_default();
@@ -1066,8 +1125,9 @@ pub async fn api_dispatch(
             let match_case = arg_bool(&args, 4, false);
             if find_text.is_empty() {
                 json!({ "ok": false, "error": "Пустой запрос поиска" })
-            } else if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
+            } else if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 let re_opt = if match_case {
                     None
@@ -1105,12 +1165,12 @@ pub async fn api_dispatch(
                         count += 1;
                     }
                 }
-                if let Err(err) = proj.save(&proj_dir) {
+                if let Err(err) = run_blocking_io(|| proj.save(&proj_dir)) {
                     return Ok(json!({ "ok": false, "error": err.to_string() }));
                 }
                 if apply_to_game
                     && count > 0
-                    && let Err(err) = reinject_project(&state, &proj_dir, &proj)
+                    && let Err(err) = run_blocking_io(|| reinject_project(&state, &proj_dir, &proj))
                 {
                     return Ok(json!({
                         "ok": false,
@@ -1124,10 +1184,12 @@ pub async fn api_dispatch(
         }
         "glossary_apply_to_project" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
+            if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
-                let mut terms = GlossaryManager::load(&state.paths.glossary_path());
+                let mut terms =
+                    run_blocking_io(|| GlossaryManager::load(&state.paths.glossary_path()));
                 terms.extend(proj.forced_glossary.iter().map(|(source, target)| GlossaryTerm {
                     id: 0,
                     source: source.clone(),
@@ -1146,9 +1208,9 @@ pub async fn api_dispatch(
                         count += 1;
                     }
                 }
-                let _ = proj.save(&proj_dir);
+                let _ = run_blocking_io(|| proj.save(&proj_dir));
                 if count > 0
-                    && let Err(err) = reinject_project(&state, &proj_dir, &proj)
+                    && let Err(err) = run_blocking_io(|| reinject_project(&state, &proj_dir, &proj))
                 {
                     return Ok(json!({
                         "ok": false,
@@ -1162,7 +1224,7 @@ pub async fn api_dispatch(
         }
         "project_progress" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            let project = studio_get_project_strings(&state, &path);
+            let project = run_blocking_io(|| studio_get_project_strings(&state, &path));
             json!({
                 "ok": project["ok"].as_bool().unwrap_or(false),
                 "counts": project.get("counts").cloned().unwrap_or_else(|| json!({})),
@@ -1171,15 +1233,16 @@ pub async fn api_dispatch(
         }
         "extract_project" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            match extract_project_only(&state, &path) {
+            match run_blocking_io(|| extract_project_only(&state, &path)) {
                 Ok(result) => result,
                 Err(err) => json!({ "ok": false, "error": err.to_string() }),
             }
         }
         "project_glossary_list" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(proj) = TranslationProject::load(&proj_dir)
+            if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 let mut pairs: Vec<(String, String)> = proj.forced_glossary.into_iter().collect();
                 pairs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
@@ -1201,11 +1264,12 @@ pub async fn api_dispatch(
             let target = arg_str(&args, 2).unwrap_or_default().trim().to_string();
             if source.is_empty() || target.is_empty() {
                 json!({ "ok": false, "error": "Заполните оригинал и перевод." })
-            } else if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
+            } else if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 proj.forced_glossary.insert(source, target);
-                match proj.save(&proj_dir) {
+                match run_blocking_io(|| proj.save(&proj_dir)) {
                     Ok(_) => json!({ "ok": true, "message": "Термин для этой игры добавлен." }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -1220,14 +1284,15 @@ pub async fn api_dispatch(
             let target = arg_str(&args, 3).unwrap_or_default().trim().to_string();
             if source.is_empty() || target.is_empty() {
                 json!({ "ok": false, "error": "Заполните оригинал и перевод." })
-            } else if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
+            } else if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 if !old_source.is_empty() {
                     proj.forced_glossary.remove(&old_source);
                 }
                 proj.forced_glossary.insert(source, target);
-                match proj.save(&proj_dir) {
+                match run_blocking_io(|| proj.save(&proj_dir)) {
                     Ok(_) => json!({ "ok": true, "message": "Термин для этой игры обновлён." }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -1238,11 +1303,12 @@ pub async fn api_dispatch(
         "project_glossary_delete" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let source = arg_str(&args, 1).unwrap_or_default();
-            if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
+            if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 proj.forced_glossary.remove(&source);
-                match proj.save(&proj_dir) {
+                match run_blocking_io(|| proj.save(&proj_dir)) {
                     Ok(_) => json!({ "ok": true, "message": "Термин удалён из словаря этой игры." }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -1252,11 +1318,12 @@ pub async fn api_dispatch(
         }
         "project_glossary_clear" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
+            if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 proj.forced_glossary.clear();
-                match proj.save(&proj_dir) {
+                match run_blocking_io(|| proj.save(&proj_dir)) {
                     Ok(_) => json!({ "ok": true, "message": "Словарь этой игры очищен." }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -1267,8 +1334,9 @@ pub async fn api_dispatch(
         "get_stream_entries" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let limit = arg_i64(&args, 1, 60).max(0) as usize;
-            if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(proj) = TranslationProject::load(&proj_dir)
+            if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
                 let entries: Vec<Value> = proj
                     .entries
@@ -1303,7 +1371,7 @@ pub async fn api_dispatch(
             let aes_key = arg_str(&args, 1).unwrap_or_default().trim().to_string();
             let p = PathBuf::from(&path);
             if p.is_dir() && !aes_key.is_empty() {
-                match fs::write(p.join("aes_key.txt"), &aes_key) {
+                match run_blocking_io(|| fs::write(p.join("aes_key.txt"), &aes_key)) {
                     Ok(_) => json!({ "ok": true, "message": "AES-ключ сохранён" }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -1314,35 +1382,40 @@ pub async fn api_dispatch(
         "get_game_aes_key" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let key_file = PathBuf::from(&path).join("aes_key.txt");
-            let aes_key = fs::read_to_string(key_file).unwrap_or_default().trim().to_string();
+            let aes_key = run_blocking_io(|| fs::read_to_string(key_file))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             json!({ "ok": true, "key": aes_key, "aes_key": aes_key })
         }
         "get_untranslated" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            studio_get_untranslated(&state, &path)
+            run_blocking_io(|| studio_get_untranslated(&state, &path))
         }
         "save_manual_translations" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let updates = args.get(1).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            studio_save_manual_translations(&state, &path, &updates)
+            run_blocking_io(|| studio_save_manual_translations(&state, &path, &updates))
         }
         "get_characters_and_glossary" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            studio_get_characters_and_glossary(&state, &path)
+            run_blocking_io(|| studio_get_characters_and_glossary(&state, &path))
         }
         "save_characters_and_glossary" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            studio_save_characters_and_glossary(&state, &path, &args)
+            run_blocking_io(|| studio_save_characters_and_glossary(&state, &path, &args))
         }
         "delete_translation" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            let det = detect_game(Path::new(&path));
+            let det = run_blocking_io(|| detect_game(Path::new(&path)));
             let norm_path = if det.ok { det.path } else { path };
-            let res = restore_game_full(&state, &norm_path);
+            let res = run_blocking_io(|| restore_game_full(&state, &norm_path));
             match res {
                 Ok(v) => {
-                    if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &norm_path)
-                        && let Err(e) = fs::remove_dir_all(&proj_dir)
+                    if let Some(proj_dir) = run_blocking_io(|| {
+                        TranslationProject::find_project_dir(&state.paths.projects_dir, &norm_path)
+                    })
+                        && let Err(e) = run_blocking_io(|| fs::remove_dir_all(&proj_dir))
                     {
                         return Ok(json!({
                             "ok": false,
@@ -1380,12 +1453,34 @@ pub async fn api_dispatch(
             });
             json!({ "ok": true })
         }
-        "table_export" => {
+        "table_export" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
                 && let Ok(proj) = TranslationProject::load(&proj_dir)
             {
-                let out_csv = state.paths.patches_dir.join(format!("{}_table.csv", proj.game_name.replace(' ', "_")));
+                let raw_name = if proj.game_name.trim().is_empty() {
+                    "game"
+                } else {
+                    proj.game_name.trim()
+                };
+                let safe_name: String = raw_name
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                            || c.is_control()
+                        {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let safe_name = safe_name.trim_end_matches([' ', '.']);
+                let safe_name = if safe_name.is_empty() { "game" } else { safe_name };
+                let out_csv = state
+                    .paths
+                    .patches_dir
+                    .join(format!("{safe_name}_table.csv"));
                 let _ = fs::create_dir_all(&state.paths.patches_dir);
                 let mut rows_cnt = 0usize;
                 if let Ok(mut wtr) = csv::Writer::from_path(&out_csv) {
@@ -1411,15 +1506,16 @@ pub async fn api_dispatch(
             } else {
                 json!({ "ok": false, "error": "Проект перевода не найден." })
             }
-        }
+        }),
         "table_import" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let Some(csv_file) = pick_file_async(&app, Some("Таблица (CSV / TSV)"), &["csv", "tsv", "txt"]).await else {
                 return Ok(json!({ "ok": false, "cancelled": true }));
             };
-            if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
-                && let Ok(mut proj) = TranslationProject::load(&proj_dir)
-                && let Ok(raw_csv) = fs::read_to_string(&csv_file)
+            if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
+                && let Ok(raw_csv) = run_blocking_io(|| fs::read_to_string(&csv_file))
             {
                 let clean = raw_csv.strip_prefix('\u{FEFF}').unwrap_or(&raw_csv);
                 let first_line = clean.lines().next().unwrap_or("");
@@ -1448,7 +1544,7 @@ pub async fn api_dispatch(
                     }
                 }
                 if updated > 0 {
-                    if let Err(e) = proj.save(&proj_dir) {
+                    if let Err(e) = run_blocking_io(|| proj.save(&proj_dir)) {
                         return Ok(json!({
                             "ok": false,
                             "translations": updated,
@@ -1457,7 +1553,7 @@ pub async fn api_dispatch(
                     }
                 }
                 if updated > 0
-                    && let Err(e) = reinject_project(&state, &proj_dir, &proj)
+                    && let Err(e) = run_blocking_io(|| reinject_project(&state, &proj_dir, &proj))
                 {
                     return Ok(json!({
                         "ok": false,
@@ -1477,7 +1573,7 @@ pub async fn api_dispatch(
                 json!({ "ok": false, "error": "Не удалось импортировать CSV таблицу." })
             }
         }
-        "translation_report" => {
+        "translation_report" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let det = detect_game(Path::new(&path));
             let mut text = format!("Kotodama v5.0 Localization Report\nИгра: {}\nДвижок: {}\nПуть: {}\n", det.name, det.engine, det.path);
@@ -1488,8 +1584,8 @@ pub async fn api_dispatch(
                 text.push_str(&format!("Строк всего: {}\nПереведено: {done}\n", proj.entries.len()));
             }
             json!({ "ok": true, "text": text })
-        }
-        "bug_report" => {
+        }),
+        "bug_report" => run_blocking_io(|| {
             let hw = detect_hardware();
             let log_tail = fs::read_to_string(state.paths.logs_dir.join("kotodama.log"))
                 .unwrap_or_default()
@@ -1510,7 +1606,7 @@ pub async fn api_dispatch(
                 log_tail
             );
             json!({ "ok": true, "text": text })
-        }
+        }),
         "system_shutdown" => {
             let confirmed = app
                 .dialog()
@@ -1536,13 +1632,13 @@ pub async fn api_dispatch(
             let Some(picked) = pick_file_async(&app, Some("GGUF"), &["gguf"]).await else {
                 return Ok(json!({ "ok": false }));
             };
-            let presets = built_in_presets(&state.paths.models_dir);
+            let presets = run_blocking_io(|| built_in_presets(&state.paths.models_dir));
             if let Some(p) = presets.into_iter().find(|x| x.id == preset_id) {
                 let dst = state.paths.models_dir.join("gguf").join(&p.filename);
                 if let Some(par) = dst.parent() {
-                    let _ = fs::create_dir_all(par);
+                    let _ = run_blocking_io(|| fs::create_dir_all(par));
                 }
-                match fs::copy(&picked, &dst) {
+                match run_blocking_io(|| fs::copy(&picked, &dst)) {
                     Ok(_) => json!({ "ok": true, "message": format!("Модель {} подключена!", p.title) }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -1563,38 +1659,40 @@ pub async fn api_dispatch(
             if raw.trim().is_empty() {
                 json!({ "ok": false })
             } else {
-                let mut title = Path::new(&raw)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Патч Kotodama")
-                    .replace("_Kotodama_Patch", "")
-                    .replace('_', " ");
-                let mut engine = String::from("Автоопределение");
-                if let Ok(file) = fs::File::open(&raw)
-                    && let Ok(mut arch) = zip::ZipArchive::new(file)
-                    && let Ok(mut readme) = arch.by_name("README_RUS.txt")
-                {
-                    let mut buf = String::new();
-                    if std::io::Read::read_to_string(&mut readme, &mut buf).is_ok() {
-                        for line in buf.lines() {
-                            if let Some(rest) = line.strip_prefix("Русификатор для игры:") {
-                                title = rest.trim().to_string();
-                            } else if let Some(rest) = line.strip_prefix("Движок игры:") {
-                                engine = rest.trim().to_string();
+                run_blocking_io(|| {
+                    let mut title = Path::new(&raw)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Патч Kotodama")
+                        .replace("_Kotodama_Patch", "")
+                        .replace('_', " ");
+                    let mut engine = String::from("Автоопределение");
+                    if let Ok(file) = fs::File::open(&raw)
+                        && let Ok(mut arch) = zip::ZipArchive::new(file)
+                        && let Ok(mut readme) = arch.by_name("README_RUS.txt")
+                    {
+                        let mut buf = String::new();
+                        if std::io::Read::read_to_string(&mut readme, &mut buf).is_ok() {
+                            for line in buf.lines() {
+                                if let Some(rest) = line.strip_prefix("Русификатор для игры:") {
+                                    title = rest.trim().to_string();
+                                } else if let Some(rest) = line.strip_prefix("Движок игры:") {
+                                    engine = rest.trim().to_string();
+                                }
                             }
                         }
                     }
-                }
-                let saved_game = state.settings.lock().expect("settings lock").game_dir.clone();
-                let game_exists = !saved_game.is_empty() && Path::new(&saved_game).is_dir();
-                json!({
-                    "ok": true,
-                    "path": raw,
-                    "title": title,
-                    "engine": engine,
-                    "game": if game_exists { saved_game } else { String::new() },
-                    "exact": game_exists,
-                    "check": if game_exists { "Патч готов к установке в выбранную игру." } else { "Выберите папку игры для установки." }
+                    let saved_game = state.settings.lock().expect("settings lock").game_dir.clone();
+                    let game_exists = !saved_game.is_empty() && Path::new(&saved_game).is_dir();
+                    json!({
+                        "ok": true,
+                        "path": raw,
+                        "title": title,
+                        "engine": engine,
+                        "game": if game_exists { saved_game } else { String::new() },
+                        "exact": game_exists,
+                        "check": if game_exists { "Патч готов к установке в выбранную игру." } else { "Выберите папку игры для установки." }
+                    })
                 })
             }
         }
@@ -1619,9 +1717,15 @@ pub async fn api_dispatch(
             }
             // Never unpack an archive into the Kotodama installation/data directory itself
             // or into a drive root: a missing/incorrect game folder could damage the tool.
-            let canonical_game = Path::new(&game_dir).canonicalize().unwrap_or_else(|_| PathBuf::from(&game_dir));
-            let canonical_data = state.paths.data_dir.canonicalize().unwrap_or_else(|_| state.paths.data_dir.clone());
-            let canonical_root = state.paths.app_root.canonicalize().unwrap_or_else(|_| state.paths.app_root.clone());
+            let canonical_game = run_blocking_io(|| {
+                Path::new(&game_dir).canonicalize().unwrap_or_else(|_| PathBuf::from(&game_dir))
+            });
+            let canonical_data = run_blocking_io(|| {
+                state.paths.data_dir.canonicalize().unwrap_or_else(|_| state.paths.data_dir.clone())
+            });
+            let canonical_root = run_blocking_io(|| {
+                state.paths.app_root.canonicalize().unwrap_or_else(|_| state.paths.app_root.clone())
+            });
             if canonical_game.parent().is_none()
                 || canonical_game.starts_with(&canonical_data)
                 || canonical_game.starts_with(&canonical_root)
@@ -1631,7 +1735,7 @@ pub async fn api_dispatch(
                 return Ok(json!({ "ok": false, "error": "Нельзя устанавливать патч в корень диска или в папку Kotodama." }));
             }
             // Engine compatibility check: the patch archive must not be applied to an unrelated game.
-            let det = detect_game(Path::new(&game_dir));
+            let det = run_blocking_io(|| detect_game(Path::new(&game_dir)));
             if !det.ok {
                 return Ok(json!({ "ok": false, "error": "Движок игры не распознан — установка патча отменена." }));
             }
@@ -1659,7 +1763,7 @@ pub async fn api_dispatch(
                 }
             }
             let (staged_import, archive_plan, staged_sha256) =
-                match stage_import_archive(Path::new(&zip_path)) {
+                match run_blocking_io(|| stage_import_archive(Path::new(&zip_path))) {
                     Ok(staged) => staged,
                     Err(e) => return Ok(json!({ "ok": false, "error": e.to_string() })),
                 };
@@ -1723,8 +1827,10 @@ pub async fn api_dispatch(
                     "error": "Установка отменена: патч может изменить код игры. Требуется явное подтверждение."
                 }));
             }
-            let project_dir = TranslationProject::find_project_dir(&state.paths.projects_dir, &det.path)
-                .or_else(|| Some(TranslationProject::project_dir(&state.paths.projects_dir, Path::new(&det.path))));
+            let project_dir = run_blocking_io(|| {
+                TranslationProject::find_project_dir(&state.paths.projects_dir, &det.path)
+                    .or_else(|| Some(TranslationProject::project_dir(&state.paths.projects_dir, Path::new(&det.path))))
+            });
             let app_clone = app.clone();
             let progress_app = app_clone.clone();
             let game_root = canonical_game.clone();
@@ -1755,7 +1861,7 @@ pub async fn api_dispatch(
             });
             json!({ "ok": true })
         }
-        "library_status" => {
+        "library_status" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             if let Some(insp) = LibraryScanner::inspect_folder(Path::new(&path), true) {
                 let proj_stats = TranslationProject::find_project_dir(&state.paths.projects_dir, &insp.path)
@@ -1787,7 +1893,7 @@ pub async fn api_dispatch(
                 );
             }
             json!({ "ok": true })
-        }
+        }),
         "library_cover" => {
             let game_path = arg_str(&args, 0).unwrap_or_default();
             let reset = arg_bool(&args, 1, false);
@@ -1807,11 +1913,11 @@ pub async fn api_dispatch(
         }
         "game_cover" => {
             let appid = arg_str(&args, 0).unwrap_or_default();
-            Value::String(
+            run_blocking_io(|| Value::String(
                 LibraryScanner::find_steam_cover_data_url(&appid).unwrap_or_default(),
-            )
+            ))
         }
-        "desktop_shortcut" => {
+        "desktop_shortcut" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let p = Path::new(&path);
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("Game");
@@ -1840,8 +1946,8 @@ pub async fn api_dispatch(
             } else {
                 json!({ "ok": false, "error": "Не найден .exe файл игры" })
             }
-        }
-        "coverage_last" => {
+        }),
+        "coverage_last" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
                 && let Ok(proj) = TranslationProject::load(&proj_dir)
@@ -1852,8 +1958,8 @@ pub async fn api_dispatch(
             } else {
                 json!({ "ok": true, "report": Value::Null, "missed": 0 })
             }
-        }
-        "coverage_check" => {
+        }),
+        "coverage_check" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             if let Some(proj_dir) = TranslationProject::find_project_dir(&state.paths.projects_dir, &path)
                 && let Ok(proj) = TranslationProject::load(&proj_dir)
@@ -1863,8 +1969,8 @@ pub async fn api_dispatch(
             } else {
                 json!({ "ok": false, "error": "Сначала выполните перевод или пробный перевод игры." })
             }
-        }
-        "urm_toggle" => {
+        }),
+        "urm_toggle" => run_blocking_io(|| {
             let path = arg_str(&args, 0).unwrap_or_default();
             let enable = arg_bool(&args, 1, true);
             let det = detect_game(Path::new(&path));
@@ -1884,20 +1990,20 @@ pub async fn api_dispatch(
                 let _ = fs::remove_file(&dst);
                 json!({ "ok": true, "installed": false, "message": "Чит-меню URM удалено из игры." })
             }
-        }
+        }),
         "scan_ui_images" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            let images = scan_game_ui_images(Path::new(&path));
+            let images = run_blocking_io(|| scan_game_ui_images(Path::new(&path)));
             json!({ "ok": true, "images": images })
         }
         "localize_ui_images" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let selected = args.get(1).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            localize_game_ui_images(Path::new(&path), &selected)
+            run_blocking_io(|| localize_game_ui_images(Path::new(&path), &selected))
         }
         "restore_ui_images" => {
             let path = arg_str(&args, 0).unwrap_or_default();
-            restore_game_ui_images(Path::new(&path))
+            run_blocking_io(|| restore_game_ui_images(Path::new(&path)))
         }
         "overlay_install_ocr" => {
             let _ = Command::new("powershell")
@@ -1905,7 +2011,7 @@ pub async fn api_dispatch(
                 .spawn();
             json!({ "ok": true })
         }
-        "progress_check" => {
+        "progress_check" => run_blocking_io(|| {
             let opts = args.first().cloned().unwrap_or(Value::Null);
             let game_dir = opts.get("game_dir").and_then(|v| v.as_str()).unwrap_or("");
             let new_mode = opts.get("mode").and_then(|v| v.as_str()).unwrap_or("local");
@@ -1933,7 +2039,7 @@ pub async fn api_dispatch(
             } else {
                 json!({ "ask": false })
             }
-        }
+        }),
         _ => json!({
             "ok": false,
             "error": format!("Команда «{method}» будет подключена на этапах движков (Этапы 3–5).")
@@ -2614,9 +2720,18 @@ fn build_coverage_report(proj: &TranslationProject) -> Value {
         })
         .collect();
     let total = items.len();
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let date = format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}",
+        now.day(),
+        u8::from(now.month()),
+        now.year(),
+        now.hour(),
+        now.minute()
+    );
     json!({
         "total": total,
-        "date": chrono::Local::now().format("%d.%m.%Y %H:%M").to_string(),
+        "date": date,
         "file": Value::Null,
         "kinds": {
             "untranslated": {
@@ -2788,7 +2903,7 @@ fn localize_game_ui_images(root: &Path, selected: &[Value]) -> Value {
         return json!({ "ok": false, "error": msg });
     }
 
-    let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let nonce = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
     let manifest_path = std::env::temp_dir().join(format!("kotodama_img_{nonce}.json"));
     if let Err(e) = fs::write(
         &manifest_path,

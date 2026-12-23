@@ -6,7 +6,7 @@ authors.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
+time.workspace = true
 csv.workspace = true
 regex.workspace = true
 serde.workspace = true
