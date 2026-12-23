@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-app"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2158,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-core"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-engines"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-llm"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "regex",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-mt"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "kotodama-ort",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-ocr"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "kotodama-ort",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-ort"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "ort",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-tm"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "rusqlite",

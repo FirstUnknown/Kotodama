@@ -1357,7 +1357,8 @@ pub async fn api_dispatch(
                 .collect::<Vec<_>>()
                 .join("\n");
             let text = format!(
-                "Kotodama v5.0.0-rust Bug Report\nRAM: {:.1} GB | GPUs: {:?}\nDataDir: {}\n\nRecent logs:\n{}",
+                "Kotodama v{}-rust Bug Report\nRAM: {:.1} GB | GPUs: {:?}\nDataDir: {}\n\nRecent logs:\n{}",
+                env!("CARGO_PKG_VERSION"),
                 hw.ram_gb,
                 hw.gpus,
                 state.paths.data_dir.display(),
@@ -1795,7 +1796,7 @@ fn handle_init(state: &AppState) -> Value {
     }
 
     json!({
-        "version": "5.0.0-rust",
+        "version": format!("{}-rust", env!("CARGO_PKG_VERSION")),
         "settings": settings,
         "presets": presets,
         "providers": providers,
