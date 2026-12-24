@@ -126,6 +126,29 @@ impl TranslationProject {
         out
     }
 
+    /// Library scan needs total and translated counts only. Parse each
+    /// project.json once instead of list_projects(..) followed by load(..).
+    pub fn list_project_stats(projects_dir: &Path) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(projects_dir) {
+            for entry in entries.flatten() {
+                let pj = entry.path().join("project.json");
+                if pj.is_file()
+                    && let Ok(raw) = fs::read_to_string(&pj)
+                    && let Ok(proj) = serde_json::from_str::<TranslationProject>(&raw)
+                {
+                    let translated = proj
+                        .entries
+                        .iter()
+                        .filter(|e| !e.translation.trim().is_empty())
+                        .count();
+                    out.push((proj.game_dir, proj.entries.len(), translated));
+                }
+            }
+        }
+        out
+    }
+
     pub fn load(project_dir: &Path) -> Result<Self> {
         let raw = fs::read_to_string(project_dir.join("project.json"))?;
         Ok(serde_json::from_str(&raw)?)
@@ -206,6 +229,54 @@ mod tests {
         assert_eq!(loaded.entries[0].translation, "Привет, мир");
         assert_eq!(loaded.game_name, "Game");
         assert!(!root.join("project.json.tmp").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_project_stats_counts_translated_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_project_stats_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let entry = |id: &str, translation: &str| ProjectEntry {
+            id: id.into(),
+            source: "source".into(),
+            translation: translation.into(),
+            speaker: None,
+            kind: "dialogue".into(),
+            scene: "test".into(),
+            status: "ai".into(),
+            params_sig: String::new(),
+        };
+        TranslationProject {
+            game_dir: "C:/Games/Alpha".into(),
+            entries: vec![entry("1", "one"), entry("2", "  "), entry("3", "three")],
+            ..Default::default()
+        }
+        .save(&root.join("alpha"))
+        .unwrap();
+        TranslationProject {
+            game_dir: "C:/Games/Beta".into(),
+            entries: vec![entry("1", "one")],
+            ..Default::default()
+        }
+        .save(&root.join("beta"))
+        .unwrap();
+
+        let mut stats = TranslationProject::list_project_stats(&root);
+        stats.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            stats,
+            vec![
+                ("C:/Games/Alpha".to_string(), 3, 2),
+                ("C:/Games/Beta".to_string(), 1, 1),
+            ]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

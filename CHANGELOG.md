@@ -7,6 +7,8 @@
 - `collect_prev_context_entries` берёт только окно из ≤7 соседних `ProjectEntry` вместо построения `ctx_tuples` по всему проекту на каждый chunk/retry. Добавлен тест эквивалентности прежнему результату.
 - Флаг `project_dirty` помечает изменения проекта и сбрасывается успешными checkpoint'ами; финальный `project.save` не выполняется, если всё уже сохранено. Это убирает дублирующее полное сохранение в конце успешного прогона.
 - `sys_for_batch_prepared` переиспользует один `GlossaryMatcher` для всех LLM-батчей вместо пересоздания нормализованного глоссария на каждый chunk.
+- `detect_hardware` кэширует результат на 60 секунд: повторные `resolve_llm_endpoint`/обновления страницы моделей больше не запускают `nvidia-smi` каждый раз.
+- `list_project_stats` парсит каждый `project.json` один раз для счётчиков библиотеки вместо `list_projects` + повторного `load`.
 
 ### Доступность
 
@@ -24,7 +26,7 @@
 
 ### Тесты
 
-- **150 unit-тестов** (было 149): `prev_context_entries_matches_full_slice_context`.
+- **151 unit-тест** (было 149): добавлены `prev_context_entries_matches_full_slice_context` и `list_project_stats_counts_translated_entries`.
 
 ## 5.1.5 — 2026-12-24
 

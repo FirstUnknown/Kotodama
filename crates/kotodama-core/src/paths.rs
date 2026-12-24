@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -418,7 +420,27 @@ pub struct HardwareInfo {
     pub gpus: Vec<GpuInfo>,
 }
 
+const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(60);
+static HARDWARE_CACHE: OnceLock<Mutex<Option<(Instant, HardwareInfo)>>> = OnceLock::new();
+
+/// Hardware changes rarely need a fresh `nvidia-smi` call on every preview,
+/// run start, or models-page refresh. Keep a short-lived process-wide cache.
 pub fn detect_hardware() -> HardwareInfo {
+    let cache = HARDWARE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, info)) = guard.as_ref()
+        && at.elapsed() < HARDWARE_CACHE_TTL
+    {
+        return info.clone();
+    }
+    let info = detect_hardware_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), info.clone()));
+    }
+    info
+}
+
+fn detect_hardware_uncached() -> HardwareInfo {
     let mut sys = System::new();
     sys.refresh_memory();
     let ram_gb = (sys.total_memory() as f64) / 1_073_741_824.0;

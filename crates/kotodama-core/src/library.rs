@@ -547,10 +547,7 @@ impl LibraryScanner {
 
         let mut project_stats: HashMap<String, (usize, usize)> = HashMap::new();
         if let Some(pdir) = projects_dir {
-            for (proj_path, gdir, _name, _eng, cnt) in TranslationProject::list_projects(pdir) {
-                let tr_cnt = TranslationProject::load(&proj_path)
-                    .map(|pr| pr.entries.iter().filter(|e| !e.translation.trim().is_empty()).count())
-                    .unwrap_or(0);
+            for (gdir, cnt, tr_cnt) in TranslationProject::list_project_stats(pdir) {
                 project_stats.insert(norm_key(&gdir), (cnt, tr_cnt));
             }
         }
