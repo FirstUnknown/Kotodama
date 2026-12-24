@@ -5081,6 +5081,7 @@ async function loadQueue() {
     const listEl = $("#queueList");
     const shutBox = $("#queueShutdown");
     const runBtn = $("#queueRunBtn");
+    const stopBtn = $("#queueStopBtn");
     const clearBtn = $("#queueClearBtn");
     const hasPending = items.some((it) => it.status === "pending");
 
@@ -5090,6 +5091,10 @@ async function loadQueue() {
       runBtn.title = hasPending
         ? "Запустить перевод ожидающих игр"
         : "Сначала добавьте игры в очередь из «Моих игр»";
+    }
+    if (stopBtn) {
+      stopBtn.classList.toggle("hidden", !S.inQueue);
+      stopBtn.disabled = !S.inQueue;
     }
     if (clearBtn) {
       clearBtn.disabled = items.length === 0 || !!S.inQueue;
@@ -5766,7 +5771,17 @@ function renderEditorTable(resetPage = true) {
     const isAct = item.idx === S.editor.activeIndex;
     row.className = "editor-string-row" + (isAct ? " active" : "");
     row.dataset.idx = item.idx;
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    row.setAttribute("aria-label", `Строка ${item.id}: ${item.status_label}`);
+    if (isAct) row.setAttribute("aria-current", "true");
     row.addEventListener("click", () => selectEditorRow(item.idx));
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectEditorRow(item.idx);
+      }
+    });
 
     const spkClass = item.speaker === "Интерфейс" ? "system" : (item.speaker === "Выбор" ? "choice" : "");
     const tgtText = item.translation ? esc(item.translation) : `<span class="ed-col-tgt empty">— Не переведено —</span>`;
@@ -5822,6 +5837,9 @@ async function selectEditorRow(origIdx) {
       return;
     }
   }
+  const hadRowFocus = !!(document.activeElement
+    && document.activeElement.classList
+    && document.activeElement.classList.contains("editor-string-row"));
   S.editor.activeIndex = origIdx;
   S.editor.dirty = false;
   updateEditorDirtyUi();
@@ -5841,8 +5859,14 @@ async function selectEditorRow(origIdx) {
 
   // Highlight active row in table
   $$(".editor-string-row").forEach(r => {
-    r.classList.toggle("active", parseInt(r.dataset.idx, 10) === origIdx);
+    const isActive = parseInt(r.dataset.idx, 10) === origIdx;
+    r.classList.toggle("active", isActive);
+    r.setAttribute("aria-current", isActive ? "true" : "false");
   });
+  if (hadRowFocus) {
+    const activeRow = $(`#editorTableBody .editor-string-row[data-idx="${origIdx}"]`);
+    if (activeRow) activeRow.focus({ preventScroll: true });
+  }
 
   const item = S.editor.strings[origIdx];
   if (!item) return;
@@ -6322,6 +6346,18 @@ document.addEventListener("DOMContentLoaded", () => {
   // Queue events
   const qRun = $("#queueRunBtn");
   if (qRun) qRun.addEventListener("click", runQueue);
+  const qStop = $("#queueStopBtn");
+  if (qStop) qStop.addEventListener("click", async () => {
+    if (!S.inQueue) return;
+    qStop.disabled = true;
+    try {
+      await api().cancel_task();
+      toast("Останавливаю очередь…");
+    } catch (err) {
+      qStop.disabled = false;
+      toast("Не удалось остановить очередь: " + err, true);
+    }
+  });
 
   const qClear = $("#queueClearBtn");
   if (qClear) qClear.addEventListener("click", async () => {

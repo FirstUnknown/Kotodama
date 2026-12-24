@@ -17,7 +17,7 @@ use kotodama_llm::{
     append_glossary_with_characters, build_translation_system_prompt, check_entry_qa,
     filter_relevant_glossary, has_unrestored_marker, is_untranslated_copy, normalize_gender_tag,
     peel_outer_tags, protect_tags, restore_tags, split_rpg_speaker_header, LlmEndpoint,
-    LlamaLaunchConfig, LlamaServerProcess, TranslationInputItem,
+    GlossaryMatcher, LlamaLaunchConfig, LlamaServerProcess, TranslationInputItem,
 };
 use kotodama_mt::OpusMtTranslator;
 use kotodama_tm::TranslationMemory;
@@ -211,13 +211,35 @@ fn compute_entry_params_sig(
     char_genders: &HashMap<String, String>,
     glossary_pairs: &[(String, String)],
 ) -> String {
+    compute_entry_params_sig_with_glossary(
+        source,
+        speaker,
+        kind,
+        model_tag,
+        style_key,
+        age_rating,
+        char_genders,
+        &GlossaryMatcher::new(glossary_pairs),
+    )
+}
+
+fn compute_entry_params_sig_with_glossary(
+    source: &str,
+    speaker: Option<&str>,
+    kind: &str,
+    model_tag: &str,
+    style_key: &str,
+    age_rating: &str,
+    char_genders: &HashMap<String, String>,
+    glossary: &GlossaryMatcher,
+) -> String {
     let empty_rpg = HashMap::new();
     let (resolved_spk, gender) =
         resolve_entry_speaker_and_gender(source, speaker, kind, char_genders, &empty_rpg);
     let spk_name = resolved_spk.as_deref().unwrap_or("");
     let src_slice = [source.to_string()];
     let src_refs: Vec<&str> = src_slice.iter().map(String::as_str).collect();
-    let rel_glossary = filter_relevant_glossary(glossary_pairs, &src_refs);
+    let rel_glossary = glossary.filter_relevant(&src_refs);
     let mut gloss_joined = String::new();
     for (k, v) in rel_glossary {
         gloss_joined.push_str(&k);
@@ -306,10 +328,11 @@ fn compute_project_target_sigs(
     let model_tag = resolve_model_tag(state, opts);
     let style_key = normalized_style_key(styles);
     let age_rating = state.age_rating().as_str();
+    let glossary = GlossaryMatcher::new(glossary_pairs);
     entries
         .iter()
         .map(|e| {
-            compute_entry_params_sig(
+            compute_entry_params_sig_with_glossary(
                 &e.source,
                 e.speaker.as_deref(),
                 &e.kind,
@@ -317,7 +340,7 @@ fn compute_project_target_sigs(
                 &style_key,
                 age_rating,
                 char_genders,
-                glossary_pairs,
+                &glossary,
             )
         })
         .collect()

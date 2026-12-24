@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -132,12 +133,21 @@ impl TranslationProject {
 
     pub fn save(&self, project_dir: &Path) -> Result<()> {
         fs::create_dir_all(project_dir)?;
-        let raw = serde_json::to_string_pretty(self)?;
         let path = project_dir.join("project.json");
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, raw)?;
-        if let Ok(file) = fs::File::open(&tmp) {
-            let _ = file.sync_all();
+        // Serialize straight to a buffered file: a large project no longer
+        // needs an extra full-size String in memory just to be written out.
+        let write_result = (|| -> Result<()> {
+            let file = fs::File::create(&tmp)?;
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, self)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
         }
         fs::rename(&tmp, &path)?;
         Ok(())
@@ -163,5 +173,39 @@ mod tests {
         assert_eq!(reloaded.entries[0].params_sig, "sig_v1");
         assert_eq!(reloaded.character_genders.get("Soraya").map(String::as_str), Some("f"));
         assert_eq!(reloaded.character_genders.get("Игрок").map(String::as_str), Some("neutral"));
+    }
+
+    #[test]
+    fn project_save_streams_and_roundtrips() {
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_project_stream_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let project = TranslationProject {
+            game_dir: "C:/Game".into(),
+            game_name: "Game".into(),
+            entries: vec![ProjectEntry {
+                id: "line-1".into(),
+                source: "Hello \"world\"".into(),
+                translation: "Привет, мир".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "test".into(),
+                status: "manual".into(),
+                params_sig: String::new(),
+            }],
+            ..Default::default()
+        };
+        project.save(&root).unwrap();
+        let loaded = TranslationProject::load(&root).unwrap();
+        assert_eq!(loaded.entries[0].translation, "Привет, мир");
+        assert_eq!(loaded.game_name, "Game");
+        assert!(!root.join("project.json.tmp").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

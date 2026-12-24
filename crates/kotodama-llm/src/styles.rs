@@ -83,61 +83,98 @@ pub fn build_styles_prompt(active_styles: &[String], rating: AgeRating) -> Strin
 
 /// Return only glossary entries whose source term appears with word boundaries inside `texts`.
 pub fn filter_relevant_glossary(glossary_pairs: &[(String, String)], texts: &[&str]) -> Vec<(String, String)> {
-    if glossary_pairs.is_empty() || texts.is_empty() {
-        return Vec::new();
-    }
-    let combined_lower: String = texts
-        .iter()
-        .map(|s| s.to_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if combined_lower.trim().is_empty() {
-        return Vec::new();
-    }
+    GlossaryMatcher::new(glossary_pairs).filter_relevant(texts)
+}
 
-    let is_word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
-    let mut out = Vec::new();
-    for (src, dst) in glossary_pairs {
-        let needle = src.trim().to_lowercase();
-        if needle.is_empty() {
-            continue;
+#[derive(Debug, Clone)]
+struct PreparedTerm {
+    lower: String,
+    src: String,
+    dst: String,
+    need_start_bound: bool,
+    need_end_bound: bool,
+}
+
+/// Pre-normalized glossary. Building it once and calling `filter_relevant`
+/// for every entry avoids repeating trim + lowercase of all terms N times.
+#[derive(Debug, Clone)]
+pub struct GlossaryMatcher {
+    terms: Vec<PreparedTerm>,
+}
+
+impl GlossaryMatcher {
+    pub fn new(glossary_pairs: &[(String, String)]) -> Self {
+        let is_word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut terms = Vec::with_capacity(glossary_pairs.len());
+        for (src, dst) in glossary_pairs {
+            let lower = src.trim().to_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            terms.push(PreparedTerm {
+                need_start_bound: lower.chars().next().is_some_and(is_word_char),
+                need_end_bound: lower.chars().last().is_some_and(is_word_char),
+                lower,
+                src: src.clone(),
+                dst: dst.clone(),
+            });
         }
-        let need_start_bound = needle.chars().next().is_some_and(is_word_char);
-        let need_end_bound = needle.chars().last().is_some_and(is_word_char);
+        Self { terms }
+    }
 
-        let mut matched = false;
-        let mut search_from = 0usize;
-        while let Some(rel) = combined_lower[search_from..].find(&needle) {
-            let start = search_from + rel;
-            let end = start + needle.len();
-            let before_ok = !need_start_bound
-                || combined_lower[..start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !is_word_char(c));
-            let after_ok = !need_end_bound
-                || combined_lower[end..]
+    /// Return only glossary entries whose source term appears with word
+    /// boundaries inside `texts`, capping the result at 60 terms.
+    pub fn filter_relevant(&self, texts: &[&str]) -> Vec<(String, String)> {
+        if self.terms.is_empty() || texts.is_empty() {
+            return Vec::new();
+        }
+        let combined_lower: String = texts
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if combined_lower.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let is_word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut out = Vec::new();
+        for term in &self.terms {
+            let needle = &term.lower;
+            let mut matched = false;
+            let mut search_from = 0usize;
+            while let Some(rel) = combined_lower[search_from..].find(needle.as_str()) {
+                let start = search_from + rel;
+                let end = start + needle.len();
+                let before_ok = !term.need_start_bound
+                    || combined_lower[..start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !is_word_char(c));
+                let after_ok = !term.need_end_bound
+                    || combined_lower[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !is_word_char(c));
+                if before_ok && after_ok {
+                    matched = true;
+                    break;
+                }
+                let step = combined_lower[start..]
                     .chars()
                     .next()
-                    .is_none_or(|c| !is_word_char(c));
-            if before_ok && after_ok {
-                matched = true;
-                break;
+                    .map_or(1, char::len_utf8);
+                search_from = start + step;
             }
-            let step = combined_lower[start..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
-            search_from = start + step;
-        }
-        if matched {
-            out.push((src.clone(), dst.clone()));
-            if out.len() >= 60 {
-                break;
+            if matched {
+                out.push((term.src.clone(), term.dst.clone()));
+                if out.len() >= 60 {
+                    break;
+                }
             }
         }
+        out
     }
-    out
 }
 
 pub fn normalize_gender_tag(raw: &str) -> &'static str {

@@ -1,5 +1,26 @@
 # Kotodama changelog
 
+## 5.1.5 — 2026-12-24
+
+### UX и доступность
+
+- На странице очереди появилась кнопка «Остановить»; она видна только во время работы очереди и вызывает `cancel_task`.
+- Строки редактора стали клавиатурно-доступными: `role=button`, `tabindex=0`, `aria-current`, выбор по Enter/Space и возврат фокуса на активную строку после перерисовки.
+- Toast получил `role=status`, `aria-live=polite`, `aria-atomic`; confirm-диалог — `aria-labelledby`/`aria-describedby` по динамическим заголовку и тексту.
+
+### Производительность
+
+- `TranslationProject::save` потоково сериализует JSON прямо в `BufWriter` и fsync'ит файл вместо создания полной строки в памяти; временный файл удаляется при ошибке.
+- Добавлен `GlossaryMatcher`: термины (trim, lowercase, границы слова) готовятся один раз, а не для каждой строки. `compute_project_target_sigs` использует один matcher на весь проект. Публичный `filter_relevant_glossary` сохраняет прежнее поведение.
+
+### CI
+
+- GitHub Actions workflow `CI` добавлен и активен: Windows, `node --check`, `cargo test --release --workspace --all-targets --locked`, release-сборка. Первый run запущен push-ом с коммитом `150ba9b`.
+
+### Тесты
+
+- **149 unit-тестов** (было 148): streaming save project.json.
+
 ## 5.1.4 — 2026-12-24
 
 ### Надёжность

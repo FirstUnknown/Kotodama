@@ -8,6 +8,7 @@ pub use llama::{LlamaLaunchConfig, LlamaServerProcess};
 pub use styles::{
     append_glossary_prompt, append_glossary_with_characters, build_styles_prompt,
     build_translation_system_prompt, filter_relevant_glossary, normalize_gender_tag, AgeRating,
+    GlossaryMatcher,
 };
 pub use tags::{
     check_entry_qa, clean_translation_output, has_unrestored_marker, is_untranslated_copy,
@@ -138,6 +139,12 @@ mod tests {
         assert_eq!(rel, vec![("Health Potion".into(), "Зелье здоровья".into())]);
         let none = filter_relevant_glossary(&terms, &["Masturbate", "Thorough digestion"]);
         assert!(none.is_empty());
+        let matcher = GlossaryMatcher::new(&terms);
+        assert_eq!(
+            matcher.filter_relevant(&["Use a Health Potion right now."]),
+            rel
+        );
+        assert!(matcher.filter_relevant(&["Masturbate", "Thorough digestion"]).is_empty());
 
         assert_eq!(normalize_gender_tag("f"), "female");
         assert_eq!(normalize_gender_tag("M"), "male");
