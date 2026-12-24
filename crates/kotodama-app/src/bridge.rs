@@ -56,6 +56,22 @@ async fn pick_file_async(app: &AppHandle, filter_name: Option<&'static str>, ext
     .flatten()
 }
 
+/// Message dialogs block until the user answers. Keep them off Tokio worker
+/// threads so the rest of the app stays responsive while the question is open.
+async fn confirm_dialog_async(app: &AppHandle, title: String, message: String) -> bool {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn arg_str(args: &[Value], idx: usize) -> Option<String> {
     args.get(idx).and_then(|v| v.as_str()).map(String::from)
 }
@@ -1768,13 +1784,12 @@ pub async fn api_dispatch(
             json!({ "ok": true, "text": text })
         }),
         "system_shutdown" => {
-            let confirmed = app
-                .dialog()
-                .message("Выключить компьютер через 60 секунд? Сохраните работу в играх и документах.")
-                .title("Kotodama — подтверждение выключения")
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::YesNo)
-                .blocking_show();
+            let confirmed = confirm_dialog_async(
+                &app,
+                "Kotodama — подтверждение выключения".to_string(),
+                "Выключить компьютер через 60 секунд? Сохраните работу в играх и документах.".to_string(),
+            )
+            .await;
             if !confirmed {
                 return Ok(json!({
                     "ok": false,
@@ -1902,28 +1917,34 @@ pub async fn api_dispatch(
             if !det.ok {
                 return Ok(json!({ "ok": false, "error": "Движок игры не распознан — установка патча отменена." }));
             }
-            // Read the declared engine from README_RUS.txt if present.
-            if let Ok(file) = fs::File::open(&zip_path)
-                && let Ok(mut arch) = zip::ZipArchive::new(file)
-                && let Ok(mut readme) = arch.by_name("README_RUS.txt")
-            {
+            // Read the declared engine from README_RUS.txt if present. Archive
+            // reads are blocking I/O and must stay off Tokio worker threads.
+            let declared_engine = run_blocking_io(|| -> Option<String> {
+                let file = fs::File::open(&zip_path).ok()?;
+                let mut arch = zip::ZipArchive::new(file).ok()?;
+                let mut readme = arch.by_name("README_RUS.txt").ok()?;
                 let mut buf = String::new();
-                if std::io::Read::read_to_string(&mut readme, &mut buf).is_ok() {
-                    for line in buf.lines() {
-                        if let Some(rest) = line.strip_prefix("Движок игры:") {
-                            let declared = rest.trim();
-                            if !declared.is_empty()
-                                && !declared.eq_ignore_ascii_case("Универсальный")
-                                && !det.engine.to_lowercase().contains(&declared.to_lowercase().split(' ').next().unwrap_or("").to_lowercase())
-                            {
-                                return Ok(json!({
-                                    "ok": false,
-                                    "error": format!("Патч собран для другого движка ({declared}), а игра определена как {} — установка отменена.", det.engine)
-                                }));
-                            }
+                std::io::Read::read_to_string(&mut readme, &mut buf).ok()?;
+                for line in buf.lines() {
+                    if let Some(rest) = line.strip_prefix("Движок игры:") {
+                        let declared = rest.trim();
+                        if !declared.is_empty() {
+                            return Some(declared.to_string());
                         }
                     }
                 }
+                None
+            });
+            if let Some(declared) = declared_engine
+                && !declared.eq_ignore_ascii_case("Универсальный")
+                && !det.engine.to_lowercase().contains(
+                    &declared.to_lowercase().split(' ').next().unwrap_or("").to_lowercase(),
+                )
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("Патч собран для другого движка ({declared}), а игра определена как {} — установка отменена.", det.engine)
+                }));
             }
             let (staged_import, archive_plan, staged_sha256) =
                 match run_blocking_io(|| stage_import_archive(Path::new(&zip_path))) {
@@ -1973,13 +1994,12 @@ pub async fn api_dispatch(
                  Патч может заменить или добавить программы и код, которые исполняет игра. \
                  Устанавливайте только патч из доверенного источника.\n\nПродолжить установку?"
             );
-            let confirmed = app
-                .dialog()
-                .message(message)
-                .title("Kotodama — подтверждение установки патча")
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::YesNo)
-                .blocking_show();
+            let confirmed = confirm_dialog_async(
+                &app,
+                "Kotodama — подтверждение установки патча".to_string(),
+                message,
+            )
+            .await;
             if !confirmed {
                 return Ok(json!({
                     "ok": false,

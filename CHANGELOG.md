@@ -24,6 +24,7 @@
 
 - `refresh_preview` при ошибке больше не подменяет данные догадкой из `S.game`: показываются причина, «Повторить проверку» и «Закрыть».
 - Live: `livePower`/`liveMode`/`liveDeep`/`liveOcrInstall`/`liveOcrRetry` проверяют `ok`, откатывают чекбокс и блокируются на время запроса; ошибки показываются toast'ом.
+- Блокирующие подтверждения `system_shutdown` и `import_install` вынесены в `spawn_blocking`; чтение `README_RUS.txt` из ZIP в `import_install` — в `run_blocking_io`, чтобы не занимать Tokio worker.
 
 ### Безопасность
 
