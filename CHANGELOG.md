@@ -1,6 +1,6 @@
 # Kotodama changelog
 
-## 5.1.6 — локальный кандидат (не опубликовано)
+## 5.2.0 — 2026-12-24
 
 ### Производительность
 
@@ -10,6 +10,7 @@
 - Preview также строит `GlossaryMatcher` один раз и переиспользует его для всех пробных chunk'ов и fallback-single.
 - `detect_hardware` кэширует результат на 60 секунд: повторные `resolve_llm_endpoint`/обновления страницы моделей больше не запускают `nvidia-smi` каждый раз.
 - `list_project_stats` парсит каждый `project.json` один раз для счётчиков библиотеки вместо `list_projects` + повторного `load`.
+- Preview-контекст теперь читает только окно ≤7 записей вокруг выбранного sample вместо `all_ctx_tuples` по всему файлу.
 
 ### Доступность
 
@@ -30,10 +31,19 @@
 
 - Feature `devtools` Tauri удалён из сборки (код его не использовал).
 - Три inline `onclick` заменены обработчиками по id; CSP больше не разрешает `script-src-attr 'unsafe-inline'`.
+- Обновления проверяют подписанный Ed25519 manifest (`Kotodama_release_manifest.json` + `.sig`) до загрузки EXE; SHA-256 и размер должны совпасть с подписанным manifest и GitHub digest.
+- Добавлены `scripts/release_manifest.mjs`, встроенный публичный ключ, `resources_verify` для сверки ресурсов с подписанным manifest и запрет path traversal.
+- IPC: allowlist из 133 методов (`frontend/api-contract.js` / `KNOWN_IPC_METHODS`), ранний отказ неизвестного метода и тест согласованности JS/Rust/ветвей dispatch.
+
+### Фоновые задачи и Live OCR
+
+- `TaskRegistry`: уникальные id/kind/title/cancel-флаг на задачу, RAII-снятие, `tasks_get`, `cancel_task(id)` отменяет только выбранную задачу; без id сохранено прежнее поведение.
+- Зарегистрированы queue, preview, translation, extract и model downloads; extract проверяет отмену до и после тяжёлого извлечения.
+- Live OCR: перевод выполняется при фоновом запросе с `seq`, цикл продолжает capture/OCR; результаты для сменившегося текста отбрасываются (latest-wins), новый текст заново ставится в очередь после завершения предыдущего перевода.
 
 ### Тесты
 
-- **152 unit-теста** (было 149): добавлены `prev_context_entries_matches_full_slice_context`, `list_project_stats_counts_translated_entries`, `prepared_glossary_prompt_matches_direct_filter`.
+- **159 unit-тестов** (было 149): добавлены проверки TaskRegistry, Ed25519-подписи/manifest, IPC-контракта, latest-wins OCR и fuzz-устойчивости `project.json` при 64 мутациях/обрезках.
 
 ## 5.1.5 — 2026-12-24
 

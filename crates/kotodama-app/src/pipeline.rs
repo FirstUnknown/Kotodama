@@ -748,11 +748,6 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
         .map(|e| (e.speaker.as_deref().unwrap_or(""), e.source.as_str()))
         .collect();
     infer_and_seed_genders(&all_pairs, &mut char_genders);
-    let all_ctx_tuples: Vec<(&str, Option<&str>, &str, &str)> = extracted
-        .iter()
-        .map(|e| (e.source.as_str(), e.speaker.as_deref(), e.kind.as_str(), e.scene.as_str()))
-        .collect();
-
     let step = (extracted.len() / 20).max(1);
     let offset = (round * 7) % step;
     let sample_with_idx: Vec<(usize, _)> = extracted
@@ -797,7 +792,19 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
                 &char_genders,
                 &empty_rpg,
             );
-            let prev_ctx = collect_prev_context_slice(&all_ctx_tuples, *orig_i, &char_genders, &empty_rpg);
+            let window_start = (*orig_i).saturating_sub(6);
+            let window: Vec<(&str, Option<&str>, &str, &str)> = extracted[window_start..=*orig_i]
+                .iter()
+                .map(|e| {
+                    (e.source.as_str(), e.speaker.as_deref(), e.kind.as_str(), e.scene.as_str())
+                })
+                .collect();
+            let prev_ctx = collect_prev_context_slice(
+                &window,
+                *orig_i - window_start,
+                &char_genders,
+                &empty_rpg,
+            );
             TranslationInputItem {
                 text: e.source.clone(),
                 speaker: spk_opt,
@@ -1343,6 +1350,9 @@ fn select_entries_for_translation(
 
 /// Extract text into project.json only: no translator, no game files are touched.
 pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Value> {
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        bail!("Извлечение отменено");
+    }
     let det = detect_game(Path::new(game_dir_str));
     if !det.ok {
         bail!("{}", det.error.unwrap_or_else(|| "Игра не распознана".into()));
@@ -1351,6 +1361,9 @@ pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Valu
     let proj_dir = TranslationProject::project_dir(&state.paths.projects_dir, &game_path);
     let existing = load_project_for_update(&proj_dir)?;
     let fresh = extract_entries(&game_path, det.engine_id)?;
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        bail!("Извлечение отменено");
+    }
     if fresh.is_empty() {
         bail!("В игре не найдено переводимых строк.");
     }
@@ -1395,6 +1408,9 @@ pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Valu
             all_pairs.push((spk, e.source.as_str()));
         }
         infer_and_seed_genders(&all_pairs, &mut project.character_genders);
+    }
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        bail!("Извлечение отменено");
     }
     project.save(&proj_dir)?;
     let total = project.entries.len();

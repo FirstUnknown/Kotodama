@@ -28,3 +28,4 @@ kotodama-engines = { path = "../kotodama-engines" }
 kotodama-llm = { path = "../kotodama-llm" }
 kotodama-mt = { path = "../kotodama-mt" }
 kotodama-ocr = { path = "../kotodama-ocr" }
+ed25519-dalek = "2.1"

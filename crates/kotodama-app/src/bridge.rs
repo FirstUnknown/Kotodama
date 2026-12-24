@@ -93,6 +93,16 @@ fn arg_u64(args: &[Value], idx: usize, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+fn game_task_title(prefix: &str, opts: &Value) -> String {
+    opts.get("game_dir")
+        .and_then(Value::as_str)
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| format!("{prefix}: {name}"))
+        .unwrap_or_else(|| prefix.to_string())
+}
+
 /// Run a synchronous, potentially slow command implementation without
 /// occupying one of Tokio's async worker threads.
 ///
@@ -310,6 +320,142 @@ fn emit_event(app: &AppHandle, payload: Value) {
     let _ = app.emit("backend-event", payload);
 }
 
+const KNOWN_IPC_METHODS: &[&str] = &[
+    "apply_scanned_lore",
+    "backup_saves",
+    "batch_replace_preview",
+    "batch_replace_strings",
+    "bug_report",
+    "cancel_task",
+    "clear_memory",
+    "close_action",
+    "coverage_check",
+    "coverage_last",
+    "delete_model",
+    "delete_translation",
+    "desktop_shortcut",
+    "detect",
+    "download_local",
+    "download_machine",
+    "export_defaults",
+    "export_package",
+    "export_project_csv",
+    "export_standalone_patch",
+    "extract_project",
+    "font_fix",
+    "font_restore",
+    "font_status",
+    "game_cover",
+    "generate_ai_variations",
+    "get_age_rating",
+    "get_available_projects",
+    "get_characters_and_glossary",
+    "get_game_aes_key",
+    "get_project_strings",
+    "get_stream_entries",
+    "get_untranslated",
+    "glossary_add",
+    "glossary_apply_to_project",
+    "glossary_clear",
+    "glossary_delete",
+    "glossary_edit",
+    "glossary_export",
+    "glossary_import",
+    "glossary_list",
+    "hardware",
+    "import_check",
+    "import_install",
+    "import_local_model",
+    "import_missed_strings",
+    "import_open",
+    "import_project_csv",
+    "init",
+    "library",
+    "library_add",
+    "library_add_folder",
+    "library_cached",
+    "library_cover",
+    "library_folders",
+    "library_forget",
+    "library_hide",
+    "library_remove_folder",
+    "library_status",
+    "library_unhide",
+    "list_models",
+    "localize_ui_images",
+    "models_disk_delete",
+    "models_disk_list",
+    "models_overview",
+    "open_data_folder",
+    "open_download_log",
+    "open_file",
+    "open_folder",
+    "open_url",
+    "overlay_autostart",
+    "overlay_cmd",
+    "overlay_hotkeys_set",
+    "overlay_install_ocr",
+    "overlay_panel_collapse",
+    "overlay_panel_open_settings",
+    "overlay_panel_ready",
+    "overlay_restart",
+    "overlay_settings",
+    "overlay_start",
+    "overlay_status",
+    "overlay_stop",
+    "pick_export_dir",
+    "pick_file",
+    "pick_folder",
+    "play_game",
+    "preview",
+    "progress_check",
+    "project_glossary_add",
+    "project_glossary_clear",
+    "project_glossary_delete",
+    "project_glossary_list",
+    "project_glossary_replace",
+    "project_progress",
+    "queue_add",
+    "queue_clear",
+    "queue_get",
+    "queue_remove",
+    "queue_run",
+    "queue_set_shutdown",
+    "queue_update_status",
+    "refresh_preview",
+    "resources_verify",
+    "restore",
+    "restore_ui_images",
+    "reveal",
+    "run_start",
+    "save_characters_and_glossary",
+    "save_game_aes_key",
+    "save_manual_translations",
+    "save_project_string",
+    "save_settings",
+    "scan_lore",
+    "scan_ui_images",
+    "set_age_rating",
+    "set_api_key",
+    "set_styles",
+    "start",
+    "system_shutdown",
+    "table_export",
+    "table_import",
+    "tasks_get",
+    "test_cloud",
+    "tm_clear_namespace",
+    "tm_delete",
+    "tm_search",
+    "tm_stats",
+    "tm_update",
+    "translation_report",
+    "update_check",
+    "update_install",
+    "urm_status",
+    "urm_toggle",
+];
+
 #[tauri::command]
 pub async fn api_dispatch(
     app: AppHandle,
@@ -317,6 +463,9 @@ pub async fn api_dispatch(
     method: String,
     args: Vec<Value>,
 ) -> Result<Value, String> {
+    if !KNOWN_IPC_METHODS.contains(&method.as_str()) {
+        return Ok(json!({ "ok": false, "error": format!("Неизвестный метод API: {method}") }));
+    }
     // Async pipeline commands take this guard inside their own arm and move it
     // into the spawned task. All synchronous writers are serialized right here.
     let mut mutation_guard = if is_exclusive_mutation_method(&method) {
@@ -366,6 +515,9 @@ pub async fn api_dispatch(
         }
         "update_check" => crate::updater::check_update().await,
         "update_install" => crate::updater::install_update(&app).await,
+        "resources_verify" => {
+            crate::updater::verify_resources(&state.paths.resources_dir).await
+        }
         "save_settings" => run_blocking_io(|| {
             handle_save_settings(&state, args.first().cloned().unwrap_or(Value::Null))
         }),
@@ -400,14 +552,41 @@ pub async fn api_dispatch(
         "set_api_key" => run_blocking_io(|| handle_set_api_key(&state, &args)),
         "test_cloud" => handle_test_cloud(&state, &args).await,
         "list_models" => handle_list_models(&state, &args).await,
-        "download_local" => run_blocking_io(|| handle_download_local(app.clone(), &state, &args)),
-        "download_machine" => run_blocking_io(|| handle_download_machine(app.clone(), &state)),
-        "cancel_task" => {
-            state.cancel_flag.store(true, Ordering::SeqCst);
-            state.download_cancel_flag.store(true, Ordering::SeqCst);
-            unload_llama_if_unused(&state).await;
-            json!({ "ok": true })
+        "download_local" => {
+            let _task = crate::begin_task(
+                "download",
+                "Загрузка локальной модели",
+                state.download_cancel_flag.clone(),
+            );
+            run_blocking_io(|| handle_download_local(app.clone(), &state, &args))
         }
+        "download_machine" => {
+            let _task = crate::begin_task(
+                "download",
+                "Загрузка модели машинного перевода",
+                state.download_cancel_flag.clone(),
+            );
+            run_blocking_io(|| handle_download_machine(app.clone(), &state))
+        }
+        "cancel_task" => {
+            let task_id = args.first().and_then(Value::as_u64);
+            let cancels_pipeline = match task_id {
+                None => true,
+                Some(id) => crate::task_registry().snapshot().into_iter().any(|task| {
+                    task.id == id && matches!(task.kind.as_str(), "translation" | "preview" | "queue")
+                }),
+            };
+            let cancelled = crate::task_registry().cancel(task_id);
+            if task_id.is_none() {
+                state.cancel_flag.store(true, Ordering::SeqCst);
+                state.download_cancel_flag.store(true, Ordering::SeqCst);
+            }
+            if cancels_pipeline {
+                unload_llama_if_unused(&state).await;
+            }
+            json!({ "ok": true, "cancelled": cancelled, "task_id": task_id })
+        }
+        "tasks_get" => json!({ "ok": true, "tasks": crate::task_registry().snapshot() }),
         "pick_folder" | "pick_export_dir" => {
             match pick_folder_async(&app).await {
                 Some(p) => Value::String(p),
@@ -803,9 +982,11 @@ pub async fn api_dispatch(
                 }));
             }
             state.cancel_flag.store(false, Ordering::SeqCst);
+            let task = crate::begin_task("queue", "Очередь перевода", state.cancel_flag.clone());
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let _run_guard = run_guard;
+                let _task = task;
                 crate::queue_runner::run_queue(app_clone).await;
             });
             json!({ "ok": true })
@@ -971,10 +1152,16 @@ pub async fn api_dispatch(
                 return Ok(json!({ "ok": false, "error": error }));
             }
             state.cancel_flag.store(false, Ordering::SeqCst);
+            let task = crate::begin_task(
+                "preview",
+                game_task_title("Пробный перевод", &opts),
+                state.cancel_flag.clone(),
+            );
             let app_clone = app.clone();
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
                 let _run_guard = run_guard;
+                let _task = task;
                 if let Err(e) = run_preview(app_clone.clone(), &temp_state, opts).await {
                     unload_llama_if_unused(&temp_state).await;
                     emit_event(&app_clone, json!({ "type": "preview_done", "ok": false, "error": e.to_string() }));
@@ -991,10 +1178,16 @@ pub async fn api_dispatch(
                 return Ok(json!({ "ok": false, "error": error }));
             }
             state.cancel_flag.store(false, Ordering::SeqCst);
+            let task = crate::begin_task(
+                "translation",
+                game_task_title("Перевод", &opts),
+                state.cancel_flag.clone(),
+            );
             let app_clone = app.clone();
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
                 let _run_guard = run_guard;
+                let _task = task;
                 if let Err(error) = run_translation_pipeline(app_clone, &temp_state, opts).await {
                     tracing::warn!("Translation run failed: {error}");
                 }
@@ -1407,6 +1600,17 @@ pub async fn api_dispatch(
         }
         "extract_project" => {
             let path = arg_str(&args, 0).unwrap_or_default();
+            state.cancel_flag.store(false, Ordering::SeqCst);
+            let title = if path.trim().is_empty() {
+                "Извлечение текста".to_string()
+            } else {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(path.as_str());
+                format!("Извлечение: {name}")
+            };
+            let _task = crate::begin_task("extract", title, state.cancel_flag.clone());
             match run_blocking_io(|| extract_project_only(&state, &path)) {
                 Ok(result) => result,
                 Err(err) => json!({ "ok": false, "error": err.to_string() }),
@@ -4472,5 +4676,58 @@ mod tests {
         assert!(error.contains("Не удалось сохранить настройки"), "{error}");
         assert_eq!(settings.age_rating, before);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_contract_matches_dispatch_and_frontend_allowlist() {
+        let source = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("bridge.rs"),
+        )
+        .unwrap();
+        let lines: Vec<&str> = source.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.contains("let out = match method.as_str()"))
+            .unwrap();
+        let end = lines
+            .iter()
+            .skip(start)
+            .position(|line| line.starts_with("    };"))
+            .map(|offset| start + offset)
+            .unwrap();
+        let mut dispatched = std::collections::BTreeSet::new();
+        for line in &lines[start..end] {
+            if !line.starts_with("        \"") {
+                continue;
+            }
+            let left = line.split("=>").next().unwrap_or("");
+            for token in left.split('"').skip(1).step_by(2) {
+                if token.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()) {
+                    dispatched.insert(token.to_string());
+                }
+            }
+        }
+        let known: std::collections::BTreeSet<String> =
+            KNOWN_IPC_METHODS.iter().map(|method| method.to_string()).collect();
+        assert_eq!(dispatched, known);
+
+        let contract = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("frontend")
+                .join("api-contract.js"),
+        )
+        .unwrap();
+        let frontend: std::collections::BTreeSet<String> = contract
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|token| {
+                token.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+            })
+            .map(str::to_string)
+            .collect();
+        assert_eq!(frontend, known);
     }
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::AppHandle;
@@ -12,6 +13,9 @@ const REPO: &str = "FirstUnknown/Kotodama";
 const RELEASE_API: &str = "https://api.github.com/repos/FirstUnknown/Kotodama/releases/latest";
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/FirstUnknown/Kotodama/releases/download/";
 const ASSET_NAME: &str = "Kotodama.exe";
+const MANIFEST_NAME: &str = "Kotodama_release_manifest.json";
+const MANIFEST_SIG_NAME: &str = "Kotodama_release_manifest.sig";
+const RELEASE_PUBLIC_KEY_HEX: &str = include_str!("../release_public_key.txt");
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn version_key(version: &str) -> Vec<u64> {
@@ -71,11 +75,20 @@ async fn fetch_latest_release(client: &reqwest::Client) -> Result<Value> {
 }
 
 fn find_asset<'a>(release: &'a Value) -> Option<&'a Value> {
+    find_asset_named(release, ASSET_NAME)
+}
+
+fn find_asset_named<'a>(release: &'a Value, name: &str) -> Option<&'a Value> {
     release
         .get("assets")?
         .as_array()?
         .iter()
-        .find(|asset| asset.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(ASSET_NAME)))
+        .find(|asset| {
+            asset
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
 }
 
 fn sha256_from_release(asset: &Value) -> Option<String> {
@@ -97,13 +110,26 @@ fn describe_release(release: &Value) -> Result<Value> {
     let latest = tag.trim_start_matches(|c| c == 'v' || c == 'V').to_string();
     let has_update = is_newer(&latest, CURRENT_VERSION);
     let asset = find_asset(release);
+    let manifest_asset = find_asset_named(release, MANIFEST_NAME);
+    let signature_asset = find_asset_named(release, MANIFEST_SIG_NAME);
     let sha256 = asset.and_then(sha256_from_release);
     let download_url = asset
         .and_then(|a| a.get("browser_download_url"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let safe_url = download_url.starts_with(RELEASE_DOWNLOAD_PREFIX);
-    let install_available = has_update && asset.is_some() && sha256.is_some() && safe_url;
+    let manifest_url = manifest_asset
+        .and_then(|asset| asset.get("browser_download_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let signature_url = signature_asset
+        .and_then(|asset| asset.get("browser_download_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let manifest_available = manifest_url.starts_with(RELEASE_DOWNLOAD_PREFIX)
+        && signature_url.starts_with(RELEASE_DOWNLOAD_PREFIX);
+    let install_available =
+        has_update && asset.is_some() && sha256.is_some() && safe_url && manifest_available;
     let notes: String = release
         .get("body")
         .and_then(Value::as_str)
@@ -126,6 +152,9 @@ fn describe_release(release: &Value) -> Result<Value> {
         "asset_size": asset.and_then(|a| a.get("size")).and_then(Value::as_u64),
         "asset_sha256": sha256,
         "download_url": download_url,
+        "manifest_available": manifest_available,
+        "manifest_url": manifest_url,
+        "manifest_signature_url": signature_url,
     }))
 }
 
@@ -149,6 +178,118 @@ fn quote_powershell(value: &str) -> String {
 
 fn valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn hex_to_bytes<const N: usize>(value: &str) -> Result<[u8; N]> {
+    let value = value.trim();
+    if value.len() != N * 2 {
+        bail!("Ожидалось {} hex-байт, получено {}", N, value.len() / 2);
+    }
+    let mut out = [0u8; N];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .context("Некорректный hex в подписи релиза")?;
+    }
+    Ok(out)
+}
+
+fn verify_manifest_signature(
+    manifest: &[u8],
+    signature_hex: &str,
+    public_key_hex: &str,
+) -> Result<()> {
+    let key: [u8; 32] = hex_to_bytes(public_key_hex)?;
+    let verifier = VerifyingKey::from_bytes(&key).context("Некорректный публичный ключ релиза")?;
+    let signature_bytes: [u8; 64] = hex_to_bytes(signature_hex)?;
+    let signature = Signature::from_bytes(&signature_bytes);
+    verifier
+        .verify(manifest, &signature)
+        .context("Подпись релизного манифеста недействительна")?;
+    Ok(())
+}
+
+fn validate_signed_manifest(manifest: &Value, expected_tag: &str) -> Result<()> {
+    if manifest.get("schema").and_then(Value::as_u64) != Some(1) {
+        bail!("Неподдерживаемая схема релизного манифеста");
+    }
+    if manifest.get("tag").and_then(Value::as_str) != Some(expected_tag) {
+        bail!("Тег релизного манифеста не совпадает с тегом GitHub Release");
+    }
+    if !manifest
+        .get("exe_sha256")
+        .and_then(Value::as_str)
+        .is_some_and(valid_sha256_hex)
+    {
+        bail!("В релизном манифесте нет корректного SHA-256 EXE");
+    }
+    if manifest
+        .get("exe_size")
+        .and_then(Value::as_u64)
+        .is_none()
+    {
+        bail!("В релизном манифесте нет размера EXE");
+    }
+    if !manifest
+        .get("resources")
+        .and_then(Value::as_array)
+        .is_some_and(|resources| {
+            resources.iter().all(|entry| {
+                entry.get("path").and_then(Value::as_str).is_some()
+                    && entry
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .is_some_and(valid_sha256_hex)
+                    && entry.get("size").and_then(Value::as_u64).is_some()
+            })
+        })
+    {
+        bail!("В релизном манифесте некорректный список ресурсов");
+    }
+    Ok(())
+}
+
+async fn fetch_signed_manifest(
+    client: &reqwest::Client,
+    manifest_url: &str,
+    signature_url: &str,
+    expected_tag: &str,
+) -> Result<Value> {
+    if !manifest_url.starts_with(RELEASE_DOWNLOAD_PREFIX)
+        || !signature_url.starts_with(RELEASE_DOWNLOAD_PREFIX)
+    {
+        bail!("Ссылки на релизный манифест не принадлежат репозиторию {REPO}.");
+    }
+    let manifest = client
+        .get(manifest_url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .context("Не удалось скачать релизный манифест")?
+        .error_for_status()
+        .context("GitHub не отдал релизный манифест")?
+        .bytes()
+        .await
+        .context("Загрузка релизного манифеста прервалась")?;
+    let signature_text = client
+        .get(signature_url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .context("Не удалось скачать подпись релизного манифеста")?
+        .error_for_status()
+        .context("GitHub не отдал подпись релизного манифеста")?
+        .text()
+        .await
+        .context("Загрузка подписи релизного манифеста прервалась")?;
+    verify_manifest_signature(
+        &manifest,
+        &signature_text,
+        RELEASE_PUBLIC_KEY_HEX.trim(),
+    )?;
+    let value: Value =
+        serde_json::from_slice(&manifest).context("Некорректный JSON релизного манифеста")?;
+    validate_signed_manifest(&value, expected_tag)?;
+    Ok(value)
 }
 
 fn staging_file_path(exe: &Path, sha256: &str, nonce: u128) -> PathBuf {
@@ -362,17 +503,34 @@ async fn install_update_inner(app: &AppHandle) -> Result<Value> {
         }));
     }
     if !info["install_available"].as_bool().unwrap_or(false) {
-        bail!("В последнем релизе нет подходящего Kotodama.exe с SHA-256. Скачайте обновление вручную со страницы Releases.");
+        bail!("В последнем релизе нет подходящего Kotodama.exe с SHA-256 и подписанным манифестом. Скачайте обновление вручную со страницы Releases.");
+    }
+    let manifest = fetch_signed_manifest(
+        &client,
+        info["manifest_url"].as_str().unwrap_or(""),
+        info["manifest_signature_url"].as_str().unwrap_or(""),
+        info["tag"].as_str().unwrap_or(""),
+    )
+    .await?;
+    let signed_sha = manifest["exe_sha256"]
+        .as_str()
+        .context("В релизном манифесте нет SHA-256 для проверки обновления")?
+        .to_ascii_lowercase();
+    if info["asset_sha256"].as_str().is_some_and(|sha| !sha.eq_ignore_ascii_case(&signed_sha)) {
+        bail!("SHA-256 EXE в релизном манифесте не совпадает с digest GitHub — установка отменена.");
+    }
+    let signed_size = manifest["exe_size"]
+        .as_u64()
+        .context("В релизном манифесте нет размера EXE")?;
+    if info["asset_size"].as_u64().is_some_and(|size| size != signed_size) {
+        bail!("Размер EXE в релизном манифесте не совпадает с размером asset GitHub — установка отменена.");
     }
     let url = info["download_url"].as_str().unwrap_or("");
     if !url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
         bail!("Ссылка на обновление не принадлежит репозиторию {REPO}.");
     }
-    let expected_sha = info["asset_sha256"]
-        .as_str()
-        .context("В релизе нет SHA-256 для проверки обновления")?
-        .to_ascii_lowercase();
-    let expected_size = info["asset_size"].as_u64();
+    let expected_sha = signed_sha;
+    let expected_size = Some(signed_size);
     let response = client
         .get(url)
         .timeout(Duration::from_secs(300))
@@ -446,6 +604,96 @@ pub async fn install_update(app: &AppHandle) -> Value {
     }
 }
 
+fn file_sha256_and_size(path: &Path) -> Result<(String, u64)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).context("Не удалось открыть файл ресурса")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer).context("Не удалось прочитать файл ресурса")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((format!("{:x}", hasher.finalize()), size))
+}
+
+fn safe_manifest_resource_path(relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(relative);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))
+        })
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Compare the installed resources with the signed manifest of the latest
+/// release. This is an IPC-diagnostics check; it never changes files.
+pub async fn verify_resources(resources_dir: &Path) -> Value {
+    let result = async {
+        let client = api_client()?;
+        let release = fetch_latest_release(&client).await?;
+        let info = describe_release(&release)?;
+        if !info["manifest_available"].as_bool().unwrap_or(false) {
+            bail!("В последнем релизе нет подписанного релизного манифеста.");
+        }
+        let manifest = fetch_signed_manifest(
+            &client,
+            info["manifest_url"].as_str().unwrap_or(""),
+            info["manifest_signature_url"].as_str().unwrap_or(""),
+            info["tag"].as_str().unwrap_or(""),
+        )
+        .await?;
+        let entries = manifest["resources"]
+            .as_array()
+            .context("В релизном манифесте нет списка ресурсов")?;
+        let mut checked = 0usize;
+        let mut missing = Vec::new();
+        let mut mismatched = Vec::new();
+        for entry in entries {
+            let relative = entry["path"].as_str().unwrap_or("");
+            let Some(relative_path) = safe_manifest_resource_path(relative) else {
+                mismatched.push(format!("{relative} (небезопасный путь)"));
+                continue;
+            };
+            checked += 1;
+            let full = resources_dir.join(relative_path);
+            match file_sha256_and_size(&full) {
+                Ok((sha, size))
+                    if sha.eq_ignore_ascii_case(entry["sha256"].as_str().unwrap_or(""))
+                        && size == entry["size"].as_u64().unwrap_or(u64::MAX) => {}
+                Ok(_) => mismatched.push(relative.to_string()),
+                Err(_) => missing.push(relative.to_string()),
+            }
+        }
+        Ok::<Value, anyhow::Error>(json!({
+            "ok": missing.is_empty() && mismatched.is_empty(),
+            "manifest_version": manifest["version"],
+            "checked": checked,
+            "missing": missing,
+            "mismatched": mismatched,
+            "message": if missing.is_empty() && mismatched.is_empty() {
+                format!("Ресурсы соответствуют подписанному манифесту v{}", manifest["version"])
+            } else {
+                format!(
+                    "Найдено проблем с ресурсами: {} отсутствует, {} отличается",
+                    missing.len(),
+                    mismatched.len()
+                )
+            },
+        }))
+    }
+    .await;
+    result.unwrap_or_else(|error| json!({ "ok": false, "error": format!("{error:#}") }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,7 +716,9 @@ mod tests {
             "html_url": "https://github.com/FirstUnknown/Kotodama/releases/tag/v9.9.9",
             "assets": [
                 {"name": "Kotodama_v5.0_Clean.zip", "size": 1, "browser_download_url": "https://github.com/FirstUnknown/Kotodama/releases/download/v9.9.9/Kotodama_v5.0_Clean.zip"},
-                {"name": "Kotodama.exe", "size": 23, "browser_download_url": "https://github.com/FirstUnknown/Kotodama/releases/download/v9.9.9/Kotodama.exe", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+                {"name": "Kotodama.exe", "size": 23, "browser_download_url": "https://github.com/FirstUnknown/Kotodama/releases/download/v9.9.9/Kotodama.exe", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                {"name": MANIFEST_NAME, "size": 100, "browser_download_url": "https://github.com/FirstUnknown/Kotodama/releases/download/v9.9.9/Kotodama_release_manifest.json"},
+                {"name": MANIFEST_SIG_NAME, "size": 128, "browser_download_url": "https://github.com/FirstUnknown/Kotodama/releases/download/v9.9.9/Kotodama_release_manifest.sig"}
             ]
         });
         let info = describe_release(&release).unwrap();
@@ -480,6 +730,50 @@ mod tests {
         let mut no_digest = release.clone();
         no_digest["assets"][1].as_object_mut().unwrap().remove("digest");
         assert_eq!(describe_release(&no_digest).unwrap()["install_available"], false);
+
+        let mut no_manifest = release.clone();
+        no_manifest["assets"].as_array_mut().unwrap().remove(2);
+        let info = describe_release(&no_manifest).unwrap();
+        assert_eq!(info["install_available"], false);
+        assert_eq!(info["manifest_available"], false);
+    }
+
+    #[test]
+    fn signed_manifest_signature_rejects_tampering() {
+        let manifest = b"kotodama-signed-manifest-test";
+        let public = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+        let signature = "2908f04a6901eb462e72114bf3e6b17a5b0f1ad2ce7cca6158aa77549de1403b1f9b36cd932e8d06303e55e6366163fd8c25414e0b59d3dfbb036f895394350a";
+        verify_manifest_signature(manifest, signature, public).unwrap();
+        assert!(verify_manifest_signature(b"tampered", signature, public).is_err());
+        assert!(verify_manifest_signature(manifest, &"00".repeat(64), public).is_err());
+    }
+
+    #[test]
+    fn signed_manifest_requires_tag_hash_size_and_resources() {
+        let good = json!({
+            "schema": 1,
+            "version": "9.9.9",
+            "tag": "v9.9.9",
+            "exe_sha256": "a".repeat(64),
+            "exe_size": 23,
+            "resources": [{"path": "ocr/model.onnx", "sha256": "b".repeat(64), "size": 10}]
+        });
+        validate_signed_manifest(&good, "v9.9.9").unwrap();
+        assert!(validate_signed_manifest(&good, "v9.9.8").is_err());
+        let mut bad = good.clone();
+        bad["exe_sha256"] = json!("xyz");
+        assert!(validate_signed_manifest(&bad, "v9.9.9").is_err());
+        let mut bad = good.clone();
+        bad["resources"] = json!([{"path": "a", "sha256": "b".repeat(64)}]);
+        assert!(validate_signed_manifest(&bad, "v9.9.9").is_err());
+    }
+
+    #[test]
+    fn manifest_resource_paths_must_stay_inside_resources_dir() {
+        assert!(safe_manifest_resource_path("ocr/model.onnx").is_some());
+        assert!(safe_manifest_resource_path("../Kotodama.exe").is_none());
+        assert!(safe_manifest_resource_path("C:/Windows/win.ini").is_none());
+        assert!(safe_manifest_resource_path("/etc/passwd").is_none());
     }
 
     #[test]

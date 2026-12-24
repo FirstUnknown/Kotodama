@@ -59,6 +59,29 @@ fn decide_ocr_text(
     OcrTextDecision::Translate
 }
 
+/// A translation is only useful for the text that is still on screen. If OCR
+/// moved on while the LLM was busy, dropping the old result is cheaper than
+/// showing a translation for dialogue that has already vanished.
+fn translation_result_is_stale(latest_observed: &str, source: &str) -> bool {
+    latest_observed != source
+}
+
+struct InFlightTranslation {
+    seq: u64,
+}
+
+struct TranslationDone {
+    seq: u64,
+    text: String,
+    result: Result<String, String>,
+    tr_start: Instant,
+    frame_start: Instant,
+    ocr_ms: u64,
+    rect: (i32, i32, i32, i32),
+    region: Option<[f64; 4]>,
+    candidate_bytes: Vec<u8>,
+}
+
 /// Exponential delay after a failed translation. Attempt 1 waits `BASE`,
 /// every further attempt doubles it, and the delay is capped at `MAX`.
 fn translate_retry_delay(attempt: u32) -> Duration {
@@ -521,6 +544,11 @@ impl LiveOverlayController {
             let mut watch_until: Option<Instant> = None;
             let mut translate_failure: Option<TranslateFailure> = None;
             let mut ocr_failure: Option<OcrFailure> = None;
+            let mut latest_observed_text = String::new();
+            let (translation_tx, mut translation_rx) =
+                tokio::sync::mpsc::unbounded_channel::<TranslationDone>();
+            let mut in_flight: Option<InFlightTranslation> = None;
+            let mut next_translation_seq: u64 = 0;
             // The saved history is loaded by the app before `start()`. Seed the
             // queue from it so the first new phrase extends it instead of
             // replacing `snapshot.recent` with a one-item list.
@@ -531,7 +559,7 @@ impl LiveOverlayController {
             let mut recent_q = seed_recent_history(&seeded_history);
             recent_q.reserve(16usize.saturating_sub(recent_q.len()));
 
-            while !stop.load(Ordering::SeqCst)
+            'live: while !stop.load(Ordering::SeqCst)
                 && generation_matches(&generation, task_generation)
             {
                 tokio::time::sleep(Duration::from_millis(poll_ms)).await;
@@ -539,6 +567,108 @@ impl LiveOverlayController {
                     || !generation_matches(&generation, task_generation)
                 {
                     break;
+                }
+                while let Ok(done) = translation_rx.try_recv() {
+                    if in_flight.as_ref().is_none_or(|active| active.seq != done.seq) {
+                        continue;
+                    }
+                    in_flight = None;
+                    if translation_result_is_stale(&latest_observed_text, &done.text) {
+                        if !latest_observed_text.is_empty() {
+                            pending_text = Some(latest_observed_text.clone());
+                            pending_since = Instant::now();
+                        }
+                        continue;
+                    }
+                    match done.result {
+                        Ok(tr) if !tr.trim().is_empty() => {
+                            prev_bytes = done.candidate_bytes;
+                            last_ocr_text = done.text.clone();
+                            pending_text = None;
+                            translate_failure = None;
+                            watch_until = Some(Instant::now() + OCR_WATCH_AFTER_TRANSLATION);
+                            let tr_ms = done.tr_start.elapsed().as_millis() as u64;
+                            let shown_ms = done.frame_start.elapsed().as_millis() as u64;
+                            let Ok(mut state) = snapshot.lock() else {
+                                break 'live;
+                            };
+                            if !generation_matches(&generation, task_generation) {
+                                break 'live;
+                            }
+                            push_recent_history(
+                                &mut recent_q,
+                                LivePhrase {
+                                    src: done.text.clone(),
+                                    tr: tr.clone(),
+                                },
+                            );
+                            if let Ok(mut vis) = visual.lock() {
+                                vis.text = tr;
+                                vis.visible = true;
+                                vis.target_rect = done.rect;
+                                vis.region = done.region;
+                            }
+                            if self_hwnd != 0 {
+                                unsafe {
+                                    let hwnd = windows::Win32::Foundation::HWND(self_hwnd as *mut _);
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                        hwnd,
+                                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                                        windows::Win32::Foundation::WPARAM(0),
+                                        windows::Win32::Foundation::LPARAM(0),
+                                    );
+                                }
+                            }
+                            state.count += 1;
+                            state.speed = LiveSpeedStats {
+                                ocr_ms: done.ocr_ms,
+                                translate_ms: tr_ms,
+                                shown_ms,
+                            };
+                            state.recent = recent_q.iter().cloned().collect();
+                            state.last_error = None;
+                        }
+                        other => {
+                            let error = match other {
+                                Ok(_) => "переводчик вернул пустой перевод".to_string(),
+                                Err(error) => error,
+                            };
+                            let failed_at = Instant::now();
+                            translate_failure = Some(match translate_failure.take() {
+                                Some(previous) => previous.next_after(&done.text, failed_at),
+                                None => TranslateFailure::new(&done.text, failed_at),
+                            });
+                            pending_text = None;
+                            watch_until = None;
+                            prev_bytes = done.candidate_bytes;
+                            let (attempts, retry_seconds) = {
+                                let failure = translate_failure
+                                    .as_ref()
+                                    .expect("translation failure was just recorded");
+                                (
+                                    failure.attempts,
+                                    failure.retry_at.saturating_duration_since(failed_at).as_secs(),
+                                )
+                            };
+                            let changed = {
+                                let Ok(mut state) = snapshot.lock() else {
+                                    break 'live;
+                                };
+                                if !generation_matches(&generation, task_generation) {
+                                    break 'live;
+                                }
+                                let message = format!("Перевод: {error}");
+                                let changed = state.last_error.as_deref() != Some(message.as_str());
+                                state.last_error = Some(message);
+                                changed
+                            };
+                            if changed {
+                                eprintln!(
+                                    "[kotodama-ocr] Ошибка перевода (попытка {attempts}, повтор через {retry_seconds} с): {error}"
+                                );
+                            }
+                        }
+                    }
                 }
                 if region_picking.load(Ordering::SeqCst) {
                     continue;
@@ -762,6 +892,7 @@ impl LiveOverlayController {
                 ocr_failure = None;
 
                 let ocr_text = ocr_out.text.trim().to_string();
+                latest_observed_text = ocr_text.clone();
                 let decision_now = Instant::now();
                 let retry_due_for_text = translate_failure.as_ref().is_some_and(|failure| {
                     failure.text == ocr_text && decision_now >= failure.retry_at
@@ -822,118 +953,47 @@ impl LiveOverlayController {
                     continue;
                 }
 
+                if in_flight.is_some() {
+                    pending_text = None;
+                    prev_bytes = candidate_bytes;
+                    continue;
+                }
+
+                let seq = next_translation_seq;
+                next_translation_seq = next_translation_seq.wrapping_add(1);
                 let tr_start = Instant::now();
-                let tr_res = {
-                    let translator = translator.clone();
-                    let src_text = ocr_text.clone();
-                    tokio::task::spawn_blocking(move || translator(&src_text))
-                        .await
-                        .ok()
-                };
-                if stop.load(Ordering::SeqCst)
-                    || !generation_matches(&generation, task_generation)
-                {
-                    break;
-                }
-
-                let tr = match tr_res {
-                    Some(Ok(tr)) if !tr.trim().is_empty() => tr,
-                    other => {
-                        let error = match other {
-                            Some(Ok(_)) => "переводчик вернул пустой перевод".to_string(),
-                            Some(Err(error)) => error,
-                            None => "задача перевода не завершилась".to_string(),
-                        };
-                        let failed_at = Instant::now();
-                        translate_failure = Some(match translate_failure.take() {
-                            Some(previous) => previous.next_after(&ocr_text, failed_at),
-                            None => TranslateFailure::new(&ocr_text, failed_at),
-                        });
-                        pending_text = None;
-                        watch_until = None;
-                        prev_bytes = candidate_bytes;
-
-                        let (attempts, retry_seconds) = {
-                            let failure = translate_failure
-                                .as_ref()
-                                .expect("translation failure was just recorded");
-                            (
-                                failure.attempts,
-                                failure.retry_at.saturating_duration_since(failed_at).as_secs(),
-                            )
-                        };
-                        let changed = {
-                            let Ok(mut state) = snapshot.lock() else {
-                                break;
-                            };
-                            if !generation_matches(&generation, task_generation) {
-                                break;
-                            }
-                            let message = format!("Перевод: {error}");
-                            let changed = state.last_error.as_deref() != Some(message.as_str());
-                            state.last_error = Some(message);
-                            changed
-                        };
-                        if changed {
-                            eprintln!(
-                                "[kotodama-ocr] Ошибка перевода (попытка {attempts}, повтор через {retry_seconds} с): {error}"
-                            );
-                        }
-                        continue;
-                    }
-                };
-
-                prev_bytes = candidate_bytes;
-                last_ocr_text = ocr_text.clone();
+                let frame_start_copy = frame_start;
+                let ocr_ms = ocr_out.ocr_ms;
+                let task_text = ocr_text.clone();
+                let task_translator = translator.clone();
+                let task_tx = translation_tx.clone();
+                let task_rect = fg.rect;
+                let task_region = region;
+                let task_candidate = candidate_bytes.clone();
+                in_flight = Some(InFlightTranslation {
+                    seq,
+                });
                 pending_text = None;
-                translate_failure = None;
-                watch_until = Some(Instant::now() + OCR_WATCH_AFTER_TRANSLATION);
-
-                let tr_ms = tr_start.elapsed().as_millis() as u64;
-                let shown_ms = frame_start.elapsed().as_millis() as u64;
-
-                // Commit the result only if this task still owns the session.
-                // Holding the snapshot lock while checking the generation also
-                // serializes this commit against `stop()` (which bumps the
-                // generation under the same lock).
-                let Ok(mut state) = snapshot.lock() else {
-                    break;
-                };
-                if !generation_matches(&generation, task_generation) {
-                    break;
-                }
-                push_recent_history(
-                    &mut recent_q,
-                    LivePhrase {
-                        src: ocr_text.clone(),
-                        tr: tr.clone(),
-                    },
-                );
-                if let Ok(mut vis) = visual.lock() {
-                    vis.text = tr.clone();
-                    vis.visible = true;
-                    vis.target_rect = fg.rect;
-                    vis.region = region;
-                }
-                if self_hwnd != 0 {
-                    unsafe {
-                        let hwnd = windows::Win32::Foundation::HWND(self_hwnd as *mut _);
-                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
-                            windows::Win32::Foundation::WPARAM(0),
-                            windows::Win32::Foundation::LPARAM(0),
-                        );
-                    }
-                }
-                state.count += 1;
-                state.speed = LiveSpeedStats {
-                    ocr_ms: ocr_out.ocr_ms,
-                    translate_ms: tr_ms,
-                    shown_ms,
-                };
-                state.recent = recent_q.iter().cloned().collect();
-                state.last_error = None;
+                prev_bytes = candidate_bytes;
+                tokio::spawn(async move {
+                    let result = match tokio::task::spawn_blocking(move || task_translator(&task_text)).await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("задача перевода не завершилась: {error}")),
+                    };
+                    let _ = task_tx.send(TranslationDone {
+                        seq,
+                        text: ocr_text,
+                        result,
+                        tr_start,
+                        frame_start: frame_start_copy,
+                        ocr_ms,
+                        rect: task_rect,
+                        region: task_region,
+                        candidate_bytes: task_candidate,
+                    });
+                });
+                continue;
             }
         });
         if let Ok(mut guard) = self.task_handle.lock() {
@@ -1292,5 +1352,12 @@ mod tests {
         generation.fetch_add(1, Ordering::SeqCst);
         assert!(!generation_matches(&generation, 7));
         assert!(generation_matches(&generation, 8));
+    }
+
+    #[test]
+    fn latest_observed_text_invalidates_old_translation() {
+        assert!(!translation_result_is_stale("Новый текст", "Новый текст"));
+        assert!(translation_result_is_stale("Новый текст", "Старый текст"));
+        assert!(translation_result_is_stale("", "Старый текст"));
     }
 }

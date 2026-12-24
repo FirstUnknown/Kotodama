@@ -279,4 +279,50 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn project_load_survives_arbitrary_json_mutations_without_panicking() {
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_project_fuzz_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base = TranslationProject {
+            game_dir: "C:/Games/Fuzz".into(),
+            entries: vec![ProjectEntry {
+                id: "1".into(),
+                source: "Hello".into(),
+                translation: "Привет".into(),
+                speaker: None,
+                kind: "dialogue".into(),
+                scene: "test".into(),
+                status: "ai".into(),
+                params_sig: String::new(),
+            }],
+            ..Default::default()
+        };
+        let valid = serde_json::to_vec(&base).unwrap();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..64usize {
+            let mut mutated = valid.clone();
+            for _ in 0..((round % 5) + 1) {
+                rng ^= rng << 7;
+                rng ^= rng >> 9;
+                let pos = (rng as usize) % mutated.len();
+                mutated[pos] ^= (rng & 0xff) as u8;
+            }
+            if round % 7 == 0 && mutated.len() > 3 {
+                let cut = (rng as usize) % mutated.len();
+                mutated.truncate(cut.max(1));
+            }
+            fs::write(root.join("project.json"), &mutated).unwrap();
+            let _ = TranslationProject::load(&root);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

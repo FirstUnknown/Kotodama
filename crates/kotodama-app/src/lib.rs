@@ -5,8 +5,9 @@ mod pipeline;
 mod queue_runner;
 mod updater;
 
+use std::collections::HashMap;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kotodama_core::{init_logging, KotodamaPaths, Settings};
@@ -20,6 +21,117 @@ use tauri::{
 };
 
 static LIVE_HISTORY_IO: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveTaskInfo {
+    pub id: u64,
+    pub kind: String,
+    pub title: String,
+}
+
+struct RegisteredTask {
+    kind: String,
+    title: String,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Process-wide task registry. Background tasks get a unique id and their
+/// own cancel flag, so `cancel_task(id)` cannot cancel an unrelated download
+/// or preview by accident.
+pub struct TaskRegistry {
+    next_id: AtomicU64,
+    tasks: Mutex<HashMap<u64, RegisteredTask>>,
+}
+
+impl TaskRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        kind: &str,
+        title: impl Into<String>,
+        cancel: Arc<AtomicBool>,
+    ) -> TaskHandle {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.tasks).insert(
+            id,
+            RegisteredTask {
+                kind: kind.to_string(),
+                title: title.into(),
+                cancel,
+            },
+        );
+        TaskHandle {
+            id,
+            registry: self.clone(),
+        }
+    }
+
+    fn finish(&self, id: u64) {
+        lock_unpoisoned(&self.tasks).remove(&id);
+    }
+
+    pub fn snapshot(&self) -> Vec<ActiveTaskInfo> {
+        let mut tasks: Vec<ActiveTaskInfo> = lock_unpoisoned(&self.tasks)
+            .iter()
+            .map(|(&id, task)| ActiveTaskInfo {
+                id,
+                kind: task.kind.clone(),
+                title: task.title.clone(),
+            })
+            .collect();
+        tasks.sort_by_key(|task| task.id);
+        tasks
+    }
+
+    pub fn cancel(&self, id: Option<u64>) -> usize {
+        let tasks = lock_unpoisoned(&self.tasks);
+        let mut count = 0;
+        for (&task_id, task) in tasks.iter() {
+            if id.is_none_or(|wanted| wanted == task_id) {
+                task.cancel.store(true, Ordering::SeqCst);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+pub struct TaskHandle {
+    id: u64,
+    registry: Arc<TaskRegistry>,
+}
+
+impl TaskHandle {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for TaskHandle {
+    fn drop(&mut self) {
+        self.registry.finish(self.id);
+    }
+}
+
+static TASK_REGISTRY: std::sync::OnceLock<Arc<TaskRegistry>> = std::sync::OnceLock::new();
+
+pub fn task_registry() -> &'static Arc<TaskRegistry> {
+    TASK_REGISTRY.get_or_init(|| Arc::new(TaskRegistry::new()))
+}
+
+pub(crate) fn begin_task(
+    kind: &str,
+    title: impl Into<String>,
+    cancel: Arc<AtomicBool>,
+) -> TaskHandle {
+    task_registry().register(kind, title, cancel)
+}
 
 /// A panic while holding a state mutex must not brick every later command:
 /// recover the inner value (all critical writes are persisted before commit).
@@ -423,6 +535,31 @@ mod tests {
         let second = RunGuard::try_acquire(&active).expect("guard must be reusable after drop");
         drop(second);
         assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn task_registry_cancels_only_the_requested_task_and_cleans_up() {
+        let registry = Arc::new(TaskRegistry::new());
+        let first_cancel = Arc::new(AtomicBool::new(false));
+        let second_cancel = Arc::new(AtomicBool::new(false));
+        let first = registry.register("preview", "Preview", first_cancel.clone());
+        let second = registry.register("download", "Download", second_cancel.clone());
+        let first_id = first.id();
+        assert_ne!(first.id(), second.id());
+        assert_eq!(registry.snapshot().len(), 2);
+
+        assert_eq!(registry.cancel(Some(first_id)), 1);
+        assert!(first_cancel.load(Ordering::SeqCst));
+        assert!(!second_cancel.load(Ordering::SeqCst));
+        assert_eq!(registry.cancel(None), 2);
+        assert!(second_cancel.load(Ordering::SeqCst));
+
+        drop(first);
+        let remaining = registry.snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, second.id());
+        drop(second);
+        assert!(registry.snapshot().is_empty());
     }
 
     #[test]

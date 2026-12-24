@@ -6,12 +6,22 @@
 
   const invoke = window.__TAURI__.core.invoke;
   const listen = window.__TAURI__.event && window.__TAURI__.event.listen;
+  const apiContract = window.KOTODAMA_API_CONTRACT;
+  const allowedMethods = new Set(
+    apiContract && Array.isArray(apiContract.methods) ? apiContract.methods : []
+  );
+  if (!allowedMethods.size) {
+    console.warn("api-contract.js не загружен — IPC allowlist отключён до перезапуска");
+  }
 
   const apiProxy = new Proxy(
     {},
     {
       get(_target, method) {
         if (typeof method !== "string") return undefined;
+        if (allowedMethods.size && !allowedMethods.has(method)) {
+          return () => Promise.reject(new Error(`Неизвестный метод API: ${method}`));
+        }
         return (...args) => invoke("api_dispatch", { method, args });
       },
     }
