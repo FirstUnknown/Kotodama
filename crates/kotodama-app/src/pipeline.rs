@@ -388,6 +388,34 @@ fn collect_prev_context_slice<'a>(
     prevs
 }
 
+/// Same context as `collect_prev_context_slice`, but reads only the current
+/// entry and its at-most-six predecessors. Chunk scheduling calls this for
+/// every batch; building the full `ctx_tuples` vector each time was O(N) per
+/// chunk, while this is O(1) regardless of project size.
+fn collect_prev_context_entries(
+    entries: &[ProjectEntry],
+    idx: usize,
+    char_genders: &HashMap<String, String>,
+    rpg_speaker_map: &HashMap<String, String>,
+) -> Vec<String> {
+    if entries.get(idx).is_none() {
+        return Vec::new();
+    }
+    let start = idx.saturating_sub(6);
+    let window: Vec<(&str, Option<&str>, &str, &str)> = entries[start..=idx]
+        .iter()
+        .map(|e| {
+            (
+                e.source.as_str(),
+                e.speaker.as_deref(),
+                e.kind.as_str(),
+                e.scene.as_str(),
+            )
+        })
+        .collect();
+    collect_prev_context_slice(&window, idx - start, char_genders, rpg_speaker_map)
+}
+
 fn collect_batch_char_genders(
     items: &[TranslationInputItem],
     char_genders: &HashMap<String, String>,
@@ -1506,6 +1534,9 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
     } = selection;
     let mut done_count = done_count;
     let mut failed_count = 0usize;
+    // `select_entries_for_translation` may already have changed statuses from
+    // TM hits, so the project starts dirty until the first successful save.
+    let mut project_dirty = true;
 
     if refresh_planned > 0 {
         emit(
@@ -1695,10 +1726,6 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                entries: &[ProjectEntry],
                                sub_vec: Vec<usize>,
                                stage: u8| {
-                let ctx_tuples: Vec<(&str, Option<&str>, &str, &str)> = entries
-                    .iter()
-                    .map(|e| (e.source.as_str(), e.speaker.as_deref(), e.kind.as_str(), e.scene.as_str()))
-                    .collect();
                 let batch_items: Vec<TranslationInputItem> = sub_vec
                     .iter()
                     .enumerate()
@@ -1712,7 +1739,12 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                             &speaker_map_arc,
                         );
                         let prev_ctx = if pos == 0 {
-                            collect_prev_context_slice(&ctx_tuples, i, &char_genders_arc, &speaker_map_arc)
+                            collect_prev_context_entries(
+                                entries,
+                                i,
+                                &char_genders_arc,
+                                &speaker_map_arc,
+                            )
                         } else {
                             Vec::new()
                         };
@@ -1816,7 +1848,9 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                 &mut tm_pending,
                                 &mut done_count,
                             );
+                            project_dirty = true;
                             if !missed.is_empty() {
+                                project_dirty = true;
                                 if stage == 0 {
                                     let sub_size = if is_gemini { 10 } else { 2 };
                                     for sub in missed.chunks(sub_size) {
@@ -1869,6 +1903,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                         "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
                                     ));
                                 }
+                                project_dirty = false;
                                 batches_since_save = 0;
                             }
                             if !stream_rows.is_empty() {
@@ -1877,6 +1912,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                             emit(&app, json!({ "type": "progress", "done": done_count, "total": total, "memory": memory_count, "failed": failed_count, "message": "Перевод..." }));
                         }
                         Ok((chunk, stage, Err(err))) => {
+                            project_dirty = true;
                             let err_str = err.to_string();
                             if state.cancel_flag.load(Ordering::SeqCst) || err_str.contains("Отменено пользователем") {
                                 continue;
@@ -1984,6 +2020,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                             &mut tm_pending,
                             &mut done_count,
                         );
+                        project_dirty = true;
                         for entry_idx in missed {
                             if project.entries[entry_idx].translation.trim().is_empty() {
                                 project.entries[entry_idx].status = "failed".into();
@@ -2022,6 +2059,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                                     "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
                                 ));
                             }
+                            project_dirty = false;
                             batches_since_save = 0;
                         }
                         if !stream_rows.is_empty() {
@@ -2030,6 +2068,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                         emit(&app, json!({ "type": "progress", "done": done_count, "total": total, "memory": memory_count, "failed": failed_count, "message": "Перевод..." }));
                     }
                     Err(err) => {
+                        project_dirty = true;
                         for &entry_idx in chunk {
                             if project.entries[entry_idx].translation.trim().is_empty() {
                                 project.entries[entry_idx].status = "failed".into();
@@ -2090,10 +2129,12 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             );
         }
     }
-    if let Err(e) = run_blocking_io(|| project.save(&proj_dir)) {
-        return Err(anyhow::anyhow!(format!(
-            "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
-        )));
+    if project_dirty {
+        if let Err(e) = run_blocking_io(|| project.save(&proj_dir)) {
+            return Err(anyhow::anyhow!(format!(
+                "Не удалось сохранить перевод в проект ({e}). Внедрение отменено, чтобы не записать несохранённые данные."
+            )));
+        }
     }
 
     emit(&app, json!({ "type": "stage", "id": "inject", "title": "Внедрение перевода" }));
@@ -3291,6 +3332,52 @@ mod tests {
                 "Мэй (female): Are you coming?".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn prev_context_entries_matches_full_slice_context() {
+        let make = |id: &str, source: &str, speaker: Option<&str>, kind: &str, scene: &str| {
+            ProjectEntry {
+                id: id.into(),
+                source: source.into(),
+                translation: String::new(),
+                speaker: speaker.map(String::from),
+                kind: kind.into(),
+                scene: scene.into(),
+                status: "pending".into(),
+                params_sig: String::new(),
+            }
+        };
+        let entries = vec![
+            make("1", "Main Menu", Some("Интерфейс"), "ui", "menu"),
+            make("2", "Are you coming?", Some("Beatrice"), "dialogue", "forest"),
+            make("3", "Press E", Some("Интерфейс"), "ui", "forest"),
+            make("4", "Wait for me!", Some("Игрок"), "dialogue", "forest"),
+            make("5", "A new scene", Some("Alex"), "dialogue", "harbor"),
+            make("6", "Where are we going?", Some("Beatrice"), "dialogue", "harbor"),
+            make("7", "To the old tower.", Some("Alex"), "dialogue", "harbor"),
+            make("8", "The end", None, "dialogue", "harbor"),
+        ];
+        let pairs: Vec<(&str, Option<&str>, &str, &str)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.source.as_str(),
+                    e.speaker.as_deref(),
+                    e.kind.as_str(),
+                    e.scene.as_str(),
+                )
+            })
+            .collect();
+        let genders = HashMap::new();
+        let rpg = HashMap::new();
+        for idx in 0..entries.len() {
+            assert_eq!(
+                collect_prev_context_entries(&entries, idx, &genders, &rpg),
+                collect_prev_context_slice(&pairs, idx, &genders, &rpg),
+                "context mismatch at index {idx}"
+            );
+        }
     }
 
     #[test]

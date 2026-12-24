@@ -542,7 +542,7 @@
           <div class="studio-bottom-bar">
             <div class="studio-progress-wrap">
               <span class="studio-pct-val js-progress-pct" id="progressPct">0%</span>
-              <div class="studio-bar-track">
+              <div class="studio-bar-track" role="progressbar" aria-label="Прогресс перевода" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                 <div class="studio-bar-fill js-progress-fill" id="progressFill" style="width: 0%;"></div>
               </div>
               <span class="studio-progress-lines" id="progressLines">0 / 0 строк</span>
@@ -601,12 +601,12 @@
 
         <!-- Filters & Search Bar -->
         <div class="editor-filter-ribbon quiet-editor-filters">
-          <div class="editor-tabs">
-            <button type="button" class="editor-tab active" data-filter="all">Все <span class="editor-tab-cnt" id="edCntAll">0</span></button>
-            <button type="button" class="editor-tab" data-filter="empty">Не переведено <span class="editor-tab-cnt" id="edCntEmpty">0</span></button>
-            <button type="button" class="editor-tab" data-filter="ai">Нейросеть <span class="editor-tab-cnt" id="edCntAi">0</span></button>
-            <button type="button" class="editor-tab" data-filter="manual">Ручные <span class="editor-tab-cnt" id="edCntManual">0</span></button>
-            <button type="button" class="editor-tab" data-filter="error">Ошибки тегов <span class="editor-tab-cnt" id="edCntError">0</span></button>
+          <div class="editor-tabs" role="tablist" aria-label="Фильтр строк редактора">
+            <button type="button" role="tab" aria-selected="true" class="editor-tab active" data-filter="all">Все <span class="editor-tab-cnt" id="edCntAll">0</span></button>
+            <button type="button" role="tab" aria-selected="false" class="editor-tab" data-filter="empty">Не переведено <span class="editor-tab-cnt" id="edCntEmpty">0</span></button>
+            <button type="button" role="tab" aria-selected="false" class="editor-tab" data-filter="ai">Нейросеть <span class="editor-tab-cnt" id="edCntAi">0</span></button>
+            <button type="button" role="tab" aria-selected="false" class="editor-tab" data-filter="manual">Ручные <span class="editor-tab-cnt" id="edCntManual">0</span></button>
+            <button type="button" role="tab" aria-selected="false" class="editor-tab" data-filter="error">Ошибки тегов <span class="editor-tab-cnt" id="edCntError">0</span></button>
           </div>
 
           <div class="editor-controls-row">
@@ -733,7 +733,7 @@
           <div class="progress-title" id="progressTitle">Подготовка…</div>
           <div class="progress-pct js-progress-pct" id="runProgressPct"></div>
         </div>
-        <div class="bar big"><div class="bar-fill js-progress-fill" id="runProgressFill"></div></div>
+        <div class="bar big" role="progressbar" aria-label="Прогресс выполнения" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="bar-fill js-progress-fill" id="runProgressFill"></div></div>
         <div class="progress-msg muted" id="progressMsg"></div>
       </div>
 

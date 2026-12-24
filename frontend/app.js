@@ -533,7 +533,12 @@ function showPage(name) {
     if (S.game) detectGame(S.game.path, true);
   }
   $$(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + name));
-  $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === name || (name === "run" && b.dataset.page === "main")));
+  $$(".nav-item").forEach((b) => {
+    const isActive = b.dataset.page === name || (name === "run" && b.dataset.page === "main");
+    b.classList.toggle("active", isActive);
+    if (isActive) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   const contentEl = $(".content");
   if (contentEl) {
     contentEl.classList.toggle("studio-page-main", name === "main");
@@ -1468,7 +1473,7 @@ async function detectGameRequest(path, quiet, background, selectionToken) {
   const pct = tot > 0 ? Math.round((done / tot) * 100) : (r.russified ? 100 : 0);
 
   $$(".js-progress-pct").forEach(el => el.textContent = pct + "%");
-  $$(".js-progress-fill").forEach(el => el.style.width = pct + "%");
+  $$(".js-progress-fill").forEach(el => setProgressFillWidth(el, pct));
   const progLines = $("#progressLines");
   if (progLines) {
     progLines.textContent = `${done.toLocaleString("ru-RU")} / ${tot.toLocaleString("ru-RU")} строк`;
@@ -1894,7 +1899,7 @@ async function openPreview(round) {
   // Активируем нижнюю панель телеметрии
   S.pvStart = Date.now();
   $$(".js-progress-pct").forEach(el => el.textContent = "0%");
-  $$(".js-progress-fill").forEach(el => el.style.width = "0%");
+  $$(".js-progress-fill").forEach(el => setProgressFillWidth(el, 0));
   const linesEl = $("#progressLines");
   if (linesEl) linesEl.textContent = "0 / 20 пробных строк";
   const spdEl = $("#studioSpeedStat");
@@ -2011,7 +2016,7 @@ function onPreviewDone(ev) {
 
   // Обновляем нижнюю телеметрию реальным замером
   $$(".js-progress-pct").forEach(el => el.textContent = "100%");
-  $$(".js-progress-fill").forEach(el => el.style.width = "100%");
+  $$(".js-progress-fill").forEach(el => setProgressFillWidth(el, 100));
   const linesEl = $("#progressLines");
   if (linesEl) linesEl.textContent = `${count} / ${count} пробных строк`;
   const pvSec = S.pvStart ? Math.max(0.5, (Date.now() - S.pvStart) / 1000) : 0;
@@ -2365,7 +2370,7 @@ async function start(extraOpts = null, expectedPath = null) {
   if ($("#studioSpeedStat")) $("#studioSpeedStat").textContent = "Загрузка…";
   if ($("#studioEtaStat")) $("#studioEtaStat").textContent = "Расчёт…";
   $$(".js-progress-pct").forEach(el => el.textContent = "0%");
-  $$(".js-progress-fill").forEach(el => el.style.width = "0%");
+  $$(".js-progress-fill").forEach(el => setProgressFillWidth(el, 0));
   const tot = S.game.total || (S.game.progress && S.game.progress.total) || 0;
   if ($("#progressLines")) $("#progressLines").textContent = `0 / ${tot.toLocaleString("ru-RU")} строк`;
 
@@ -2382,6 +2387,14 @@ async function start(extraOpts = null, expectedPath = null) {
   };
 }
 
+function setProgressFillWidth(fill, pct) {
+  fill.style.width = pct + "%";
+  const bar = fill.parentElement;
+  if (bar && bar.getAttribute("role") === "progressbar") {
+    bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+  }
+}
+
 function setProgress(fraction, title, msg) {
   if (title != null && $("#progressTitle")) $("#progressTitle").textContent = title;
   if (msg != null && $("#progressMsg")) $("#progressMsg").textContent = msg;
@@ -2392,7 +2405,7 @@ function setProgress(fraction, title, msg) {
     } else {
       if (bar) bar.classList.remove("indeterminate");
       const pct = Math.max(0, Math.min(100, fraction * 100));
-      fill.style.width = pct + "%";
+      setProgressFillWidth(fill, pct);
     }
   });
   $$(".js-progress-pct").forEach((pctEl) => {
@@ -2474,7 +2487,7 @@ window.onBackendEvent = (ev) => {
       if (ev.failed != null && $("#studioErrStat")) $("#studioErrStat").textContent = ev.failed.toLocaleString("ru-RU");
       const pct = Math.min(100, Math.max(0, Math.floor(f * 100)));
       $$(".js-progress-pct").forEach(el => el.textContent = pct + "%");
-      $$(".js-progress-fill").forEach(el => el.style.width = pct + "%");
+      $$(".js-progress-fill").forEach(el => setProgressFillWidth(el, pct));
       if (ev.done != null && ev.total != null) {
         const progLines = $("#progressLines");
         if (progLines) progLines.textContent = `${done.toLocaleString("ru-RU")} / ${total.toLocaleString("ru-RU")} строк`;
@@ -2651,7 +2664,7 @@ function finishRun(ev) {
     markStage("__end__", "done");
     $$("#stepper li").forEach((li) => li.classList.add("done"));
     $$(".js-progress-pct").forEach(el => el.textContent = "100%");
-    $$(".js-progress-fill").forEach(el => el.style.width = "100%");
+    $$(".js-progress-fill").forEach(el => setProgressFillWidth(el, 100));
     const tot = (S.game && (S.game.total || (S.game.progress && S.game.progress.total))) || (ev.stats && ev.stats.translated) || 0;
     if ($("#progressLines") && tot > 0) {
       $("#progressLines").textContent = `${tot.toLocaleString("ru-RU")} / ${tot.toLocaleString("ru-RU")} строк`;
@@ -7030,8 +7043,11 @@ document.addEventListener("DOMContentLoaded", () => {
   // Tabs filtering
   $$(".editor-tab").forEach(tab => {
     tab.addEventListener("click", () => {
-      $$(".editor-tab").forEach(t => t.classList.remove("active"));
-      tab.classList.add("active");
+      $$(".editor-tab").forEach(t => {
+        const active = t === tab;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
       S.editor.filter = tab.dataset.filter || "all";
       renderEditorTable(true);
       syncEditorSelectionToVisiblePage();
