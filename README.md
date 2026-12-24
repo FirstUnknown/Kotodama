@@ -16,7 +16,7 @@ Kotodama — настольное AI-приложение для локализ�
 Готовые сборки для Windows x64 публикуются в разделе [Releases](../../releases/latest):
 
 - `Kotodama.exe` — основной исполняемый файл;
-- `Kotodama_v5.1.1_Clean.zip` — та же сборка в архиве.
+- `Kotodama_v5.1.2_Clean.zip` — та же сборка в архиве.
 
 Нужна Windows 10/11 x64. При первом запуске может потребоваться Microsoft Edge WebView2.
 

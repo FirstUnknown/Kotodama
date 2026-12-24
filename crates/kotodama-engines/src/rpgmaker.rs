@@ -950,11 +950,14 @@ fn extract_plugin_entries(plugins: &[Value], out: &mut Vec<ExtractedEntry>) {
         let mut candidates: Vec<(String, String)> = Vec::new();
         match name {
             "WAY_Achievements" => {
-                collect_plugin_top_fields(params, &["titleText", "categories"], &mut candidates);
+                collect_plugin_top_fields(params, &["titleText"], &mut candidates);
                 if let Some(list) = params.get("achievementList") {
                     let mut raw = Vec::new();
                     collect_plugin_leaves(list, "achievementList", &mut raw);
-                    let allowed = ["name", "description", "notCompletedDescription", "category"];
+                    // `category` is an internal filter key persisted in WAY_Achievements saves.
+                    // Translating it (and `categories`) leaves old saves with a category that
+                    // no longer matches the category list, so the achievement list turns empty.
+                    let allowed = ["name", "description", "notCompletedDescription"];
                     for (path, text) in raw {
                         if allowed.contains(&last_path_part(&path)) {
                             candidates.push((path, text));
@@ -1542,6 +1545,34 @@ mod tests {
         assert_eq!(decoded["description"], "\"Привет\\nмир\"");
         assert_eq!(decoded["condition"], "$gameVariables.value(1) === 1");
         assert_eq!(decoded["notCompletedDescription"], "Not yet.");
+    }
+
+    #[test]
+    fn way_achievement_category_keys_are_not_translatable() {
+        let achievement = serde_json::json!({
+            "name": "Hero",
+            "description": "Done",
+            "notCompletedDescription": "Not yet",
+            "category": "all",
+            "condition": "true"
+        });
+        let list = serde_json::json!([achievement.to_string()]).to_string();
+        let plugins = vec![serde_json::json!({
+            "name": "WAY_Achievements",
+            "status": true,
+            "parameters": {
+                "titleText": "\\i[87]Achievements",
+                "categories": "[\"all\"]",
+                "achievementList": list
+            }
+        })];
+        let mut out = Vec::new();
+        extract_plugin_entries(&plugins, &mut out);
+        let ids: Vec<&str> = out.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.iter().any(|id| id.ends_with("titleText")));
+        assert!(ids.iter().any(|id| id.ends_with("/description")));
+        assert!(!ids.iter().any(|id| id.ends_with("/category")));
+        assert!(!ids.iter().any(|id| id.ends_with(":categories/0")));
     }
 
     #[test]
