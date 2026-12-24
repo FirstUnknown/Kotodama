@@ -20,6 +20,14 @@ use tauri::{
 
 static LIVE_HISTORY_IO: Mutex<()> = Mutex::new(());
 
+/// A panic while holding a state mutex must not brick every later command:
+/// recover the inner value (all critical writes are persisted before commit).
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub struct AppState {
     pub paths: KotodamaPaths,
     pub settings: Mutex<Settings>,
@@ -28,6 +36,8 @@ pub struct AppState {
     pub llm_client: LlmClient,
     pub llama_server: Arc<tokio::sync::Mutex<Option<LlamaServerProcess>>>,
     pub cancel_flag: Arc<AtomicBool>,
+    /// Model downloads must be cancellable independently from translation runs.
+    pub download_cancel_flag: Arc<AtomicBool>,
     /// True while a translation run or preview owns the pipeline. Shared with task clones.
     #[cfg(not(test))]
     pub run_active: Arc<AtomicBool>,
@@ -72,6 +82,13 @@ impl AppState {
         };
         let _ = resolved_paths.ensure_dirs();
         init_logging(&resolved_paths.logs_dir);
+        match kotodama_core::QueueManager::recover_interrupted(&resolved_paths.queue_path()) {
+            Ok(recovered) if recovered > 0 => {
+                tracing::warn!("Восстановлено прерванных задач очереди: {recovered}");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!("Не удалось проверить очередь после запуска: {error}"),
+        }
 
         let settings = Settings::load(&resolved_paths.settings_path());
         let mut default_styles = vec!["uncensored".to_string(), "gender".to_string()];
@@ -87,6 +104,7 @@ impl AppState {
             llm_client: LlmClient::new(),
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            download_cancel_flag: Arc::new(AtomicBool::new(false)),
             #[cfg(not(test))]
             run_active: Arc::new(AtomicBool::new(false)),
             live_overlay: Arc::new(LiveOverlayController::new()),
@@ -96,12 +114,13 @@ impl AppState {
     pub fn clone_for_task(&self) -> Self {
         Self {
             paths: self.paths.clone(),
-            settings: Mutex::new(self.settings.lock().expect("settings lock").clone()),
-            active_styles: Mutex::new(self.active_styles.lock().expect("styles lock").clone()),
-            bypass_tm_read: Mutex::new(*self.bypass_tm_read.lock().expect("bypass lock")),
+            settings: Mutex::new(crate::lock_unpoisoned(&self.settings).clone()),
+            active_styles: Mutex::new(crate::lock_unpoisoned(&self.active_styles).clone()),
+            bypass_tm_read: Mutex::new(*crate::lock_unpoisoned(&self.bypass_tm_read)),
             llm_client: self.llm_client.clone(),
             llama_server: self.llama_server.clone(),
             cancel_flag: self.cancel_flag.clone(),
+            download_cancel_flag: self.download_cancel_flag.clone(),
             #[cfg(not(test))]
             run_active: self.run_active.clone(),
             live_overlay: self.live_overlay.clone(),
@@ -123,7 +142,7 @@ impl AppState {
     }
 
     pub fn age_rating(&self) -> AgeRating {
-        let st = self.settings.lock().expect("settings lock");
+        let st = crate::lock_unpoisoned(&self.settings);
         AgeRating::from_str_lossy(&st.age_rating)
     }
 }
@@ -146,7 +165,7 @@ fn spawn_live_panel_sync(app: tauri::AppHandle) {
             };
             let state = app.state::<AppState>();
             let (running, game_rect) = {
-                let snap = state.live_overlay.snapshot.lock().expect("snap lock");
+                let snap = crate::lock_unpoisoned(&state.live_overlay.snapshot);
                 (snap.running, snap.game.as_ref().map(|g| g.rect))
             };
             let ready = state.live_overlay.panel_ready();
@@ -389,5 +408,17 @@ mod tests {
         let second = RunGuard::try_acquire(&active).expect("guard must be reusable after drop");
         drop(second);
         assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn poisoned_state_lock_is_recovered() {
+        let mutex = Mutex::new(41);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("forced poison for recovery test");
+        }));
+        assert!(mutex.is_poisoned());
+        let guard = lock_unpoisoned(&mutex);
+        assert_eq!(*guard, 41);
     }
 }

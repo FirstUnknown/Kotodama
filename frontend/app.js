@@ -725,6 +725,18 @@ function bindUi() {
       });
     }
   });
+  const studioPvStop = $("#studioPvStopBtn");
+  if (studioPvStop) studioPvStop.addEventListener("click", async () => {
+    studioPvStop.disabled = true;
+    const pvDesc = $("#studioPreviewDesc");
+    if (pvDesc) pvDesc.textContent = "Останавливаю пробный перевод…";
+    try {
+      await api().cancel_task();
+    } catch (err) {
+      studioPvStop.disabled = false;
+      toast("Не удалось остановить пробный перевод: " + err, true);
+    }
+  });
   $("#pvAgain").addEventListener("click", () => openPreview((S.pvRound || 0) + 1));
   $("#pvGo").addEventListener("click", () => { $("#previewModal").classList.add("hidden"); start(); });
   $("#restoreBtn").addEventListener("click", () => restoreGame(S.game && S.game.path));
@@ -1180,7 +1192,9 @@ function updateProjectProgressUi(counts, message = "") {
   const errors = Number(counts && counts.error) || 0;
   const done = Math.min(all, Math.max(0, ai + manual));
   const pending = Math.min(all, empty + errors);
-  const pct = all > 0 ? Math.min(100, Math.round(((done + errors) / all) * 100)) : 0;
+  // Failed tag-validation rows are not completed work. They stay pending and
+  // are reported separately instead of letting the bar show 100% by mistake.
+  const pct = all > 0 ? Math.min(100, Math.round((done / all) * 100)) : 0;
   S.projectCounts = { all, empty, ai, manual, errors, done, pending, pct };
   card.classList.remove("hidden");
   card.classList.toggle("empty-project", all === 0);
@@ -1851,8 +1865,13 @@ async function openPreview(round) {
 
   const againBtn = $("#studioPvAgainBtn");
   const goBtn = $("#studioPvGoBtn");
+  const stopViewBtn = $("#studioPvStopBtn");
   if (againBtn) againBtn.disabled = true;
   if (goBtn) goBtn.disabled = true;
+  if (stopViewBtn) {
+    stopViewBtn.classList.remove("hidden");
+    stopViewBtn.disabled = false;
+  }
 
   // Очищаем стрим Studio и выводим статусную строку запуска
   const stream = $("#studioStream");
@@ -1895,6 +1914,7 @@ async function openPreview(round) {
     if (pvDesc) pvDesc.textContent = "Ошибка: " + String(err);
     if (againBtn) againBtn.disabled = false;
     if (goBtn) goBtn.disabled = false;
+    if (stopViewBtn) stopViewBtn.classList.add("hidden");
     toast("Ошибка пробного перевода: " + String(err), true);
     return;
   }
@@ -1902,6 +1922,7 @@ async function openPreview(round) {
     if (pvDesc) pvDesc.textContent = "Ошибка: " + r.error;
     if (againBtn) againBtn.disabled = false;
     if (goBtn) goBtn.disabled = false;
+    if (stopViewBtn) stopViewBtn.classList.add("hidden");
     toast(r.error, true);
     addStudioStreamRow({
       id: "#" + String(studioStreamSeq++).padStart(4, "0"),
@@ -1925,8 +1946,13 @@ function onPreviewDone(ev) {
 
   const againBtn = $("#studioPvAgainBtn");
   const goBtn = $("#studioPvGoBtn");
+  const stopViewBtn = $("#studioPvStopBtn");
   if (againBtn) againBtn.disabled = false;
   if (goBtn) goBtn.disabled = false;
+  if (stopViewBtn) {
+    stopViewBtn.classList.add("hidden");
+    stopViewBtn.disabled = false;
+  }
 
   const pvDesc = $("#studioPreviewDesc");
 
@@ -5029,8 +5055,10 @@ async function loadQueue() {
         : "Сначала добавьте игры в очередь из «Моих игр»";
     }
     if (clearBtn) {
-      clearBtn.disabled = items.length === 0;
-      clearBtn.title = items.length === 0 ? "Очередь пуста" : "Удалить все задачи из очереди";
+      clearBtn.disabled = items.length === 0 || !!S.inQueue;
+      clearBtn.title = S.inQueue
+        ? "Очередь выполняется — дождитесь завершения"
+        : items.length === 0 ? "Очередь пуста" : "Удалить все задачи из очереди";
     }
 
     if (items.length === 0) {
@@ -5065,6 +5093,7 @@ async function loadQueue() {
 
     listEl.querySelectorAll(".queue-del").forEach(b => {
       b.addEventListener("click", async () => {
+        if (S.inQueue) return toast("Очередь выполняется — дождитесь завершения", true);
         const p = b.dataset.path;
         await api().queue_remove(p);
         toast("Удалено из очереди");
@@ -5140,6 +5169,7 @@ async function runQueue() {
     }
   } finally {
     S.inQueue = false;
+    await loadQueue();
     if (runBtn) {
       runBtn.disabled = !((currentQueueData && currentQueueData.items) || []).some((it) => it.status === "pending");
       runBtn.innerHTML = '<span class="i" data-icon="play"></span>Запустить очередь';
@@ -6314,6 +6344,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const qClear = $("#queueClearBtn");
   if (qClear) qClear.addEventListener("click", async () => {
+    if (S.inQueue) return toast("Очередь выполняется — дождитесь завершения", true);
     await api().queue_clear();
     toast("Очередь очищена");
     loadQueue();
@@ -7035,6 +7066,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const batchExec = $("#batchExecuteBtn");
   if (batchExec) {
+    const batchText = $("#confirmText");
+    if (batchText) batchText.style.whiteSpace = "pre-line";
     batchExec.addEventListener("click", async () => {
       const g = S.game || (S.lib && S.lib.current);
       const targetPath = S.editor.gameDir || (g && g.path) || (S.init && S.init.settings && S.init.settings.game_dir) || "";
@@ -7044,17 +7077,45 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (!findText) return toast("Введите текст для поиска!", true);
 
+      if (batchExec.disabled) return;
+      batchExec.disabled = true;
       try {
-        const res = await api().batch_replace_strings(targetPath, findText, replaceText, true, matchCase);
-        if (res && res.ok) {
-          toast(`Успешно заменено в ${res.replaced_count} строках!`);
-          if (batchModal) batchModal.classList.add("hidden");
-          loadStringEditor(targetPath);
-        } else {
-          toast((res && res.error) || "Ошибка пакетной замены", true);
+        const preview = await api().batch_replace_preview(targetPath, findText, replaceText, matchCase);
+        if (!preview || !preview.ok) {
+          toast((preview && preview.error) || "Ошибка предварительного просмотра", true);
+          return;
         }
+        if (!preview.replaced_count) {
+          toast("Совпадений не найдено — проект и игра не изменены.", true);
+          return;
+        }
+        const samples = (preview.samples || []).map((s) =>
+          `${s.number}. ${s.id}${s.manual ? " · ручная строка" : ""}\n   ${s.before}\n   → ${s.after}`
+        ).join("\n");
+        const manual = preview.manual_affected ? `\nИз них ручных строк: ${preview.manual_affected}.` : "";
+        const more = preview.truncated ? "\nПоказаны только первые 5 совпадений." : "";
+        const text = `Будет изменено строк: ${preview.replaced_count}.${manual}${more}\n\n${samples || "Примеры недоступны."}\n\nБудет сохранён project.json и изменения будут внедрены в игру. Продолжить?`;
+        confirmBox(`Применить пакетную замену в ${preview.replaced_count} строках?`, text, async () => {
+          try {
+            batchExec.disabled = true;
+            const res = await api().batch_replace_strings(targetPath, findText, replaceText, true, matchCase, true, preview.replaced_count);
+            if (res && res.ok) {
+              toast(`Успешно заменено в ${res.replaced_count} строках!`);
+              if (batchModal) batchModal.classList.add("hidden");
+              loadStringEditor(targetPath);
+            } else {
+              toast((res && res.error) || "Ошибка пакетной замены", true);
+            }
+          } catch (err) {
+            toast("Ошибка замены: " + err, true);
+          } finally {
+            batchExec.disabled = false;
+          }
+        });
       } catch (err) {
-        toast("Ошибка замены: " + err, true);
+        toast("Ошибка предварительного просмотра: " + err, true);
+      } finally {
+        batchExec.disabled = false;
       }
     });
   }

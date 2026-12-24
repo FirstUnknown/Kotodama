@@ -252,7 +252,7 @@ fn entry_needs_refresh(entry: &ProjectEntry, refresh_mode: &str, current_sig: &s
 }
 
 fn resolve_model_tag(state: &AppState, opts: &Value) -> String {
-    let settings = state.settings.lock().expect("settings lock").clone();
+    let settings = crate::lock_unpoisoned(&state.settings).clone();
     let mode = opts
         .get("mode")
         .and_then(|v| v.as_str())
@@ -465,7 +465,7 @@ pub fn find_gguf_model(paths: &KotodamaPaths, settings: &Settings, preset_id: &s
 }
 
 pub async fn resolve_llm_endpoint(state: &AppState, opts: &Value) -> Result<LlmEndpoint> {
-    let settings = state.settings.lock().expect("settings lock").clone();
+    let settings = crate::lock_unpoisoned(&state.settings).clone();
     let mode = opts
         .get("mode")
         .and_then(|v| v.as_str())
@@ -647,7 +647,6 @@ async fn translate_lines_with_backend(
 }
 
 pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Result<()> {
-    state.cancel_flag.store(false, Ordering::SeqCst);
     let game_dir = opts.get("game_dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let round = opts.get("round").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let mode = opts.get("mode").and_then(|v| v.as_str()).unwrap_or("local");
@@ -655,7 +654,7 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
         .get("styles")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_else(|| state.active_styles.lock().expect("styles lock").clone());
+        .unwrap_or_else(|| crate::lock_unpoisoned(&state.active_styles).clone());
 
     let det = run_blocking_io(|| detect_game(Path::new(&game_dir)));
     if !det.ok {
@@ -1322,8 +1321,6 @@ pub fn extract_project_only(state: &AppState, game_dir_str: &str) -> Result<Valu
 }
 
 async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) -> Result<()> {
-    state.cancel_flag.store(false, Ordering::SeqCst);
-
     let game_dir_str = opts.get("game_dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let force_fresh = opts.get("force_fresh").and_then(|v| v.as_bool()).unwrap_or(false);
     let refresh_mode = opts
@@ -1339,7 +1336,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
         .get("styles")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_else(|| state.active_styles.lock().expect("styles lock").clone());
+        .unwrap_or_else(|| crate::lock_unpoisoned(&state.active_styles).clone());
 
     emit(&app, json!({ "type": "stage", "id": "detect", "title": "Определение движка" }));
     let det = run_blocking_io(|| detect_game(Path::new(&game_dir_str)));
@@ -2266,7 +2263,7 @@ pub fn build_refresh_preview(state: &AppState, opts: &Value) -> Value {
         .get("styles")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_else(|| state.active_styles.lock().expect("styles lock").clone());
+        .unwrap_or_else(|| crate::lock_unpoisoned(&state.active_styles).clone());
 
     let mut effective_genders = proj.character_genders.clone();
     let mut all_pairs: Vec<(&str, &str)> = Vec::with_capacity(proj.entries.len());
@@ -3197,6 +3194,7 @@ mod tests {
             llm_client: crate::LlmClient::new(),
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_overlay: Arc::new(crate::LiveOverlayController::new()),
         }
     }
@@ -3675,6 +3673,7 @@ mod tests {
             llm_client: crate::LlmClient::new(),
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_overlay: Arc::new(crate::LiveOverlayController::new()),
         };
         let game_a_path = game_a.display().to_string();
@@ -3754,6 +3753,7 @@ mod tests {
             llm_client: crate::LlmClient::new(),
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_overlay: Arc::new(crate::LiveOverlayController::new()),
         };
         let path = game.display().to_string();

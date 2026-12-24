@@ -97,7 +97,52 @@ fn run_blocking_io<T>(f: impl FnOnce() -> T) -> T {
 }
 
 const RUN_BUSY_ERROR: &str =
-    "Другой перевод или пробный перевод уже выполняется. Дождитесь его завершения или остановите текущий запуск.";
+    "Другая операция уже изменяет игру или проект. Дождитесь её завершения или остановите текущий запуск.";
+
+/// Commands that synchronously change a translation project or game files.
+/// They all share the same exclusive guard as preview/translation runs so an
+/// editor save or a restore can never race the pipeline's checkpoint.
+fn is_exclusive_mutation_method(method: &str) -> bool {
+    matches!(
+        method,
+        "font_fix"
+            | "font_restore"
+            | "restore"
+            | "import_project_csv"
+            | "import_missed_strings"
+            | "save_project_string"
+            | "batch_replace_strings"
+            | "glossary_apply_to_project"
+            | "extract_project"
+            | "project_glossary_add"
+            | "project_glossary_replace"
+            | "project_glossary_delete"
+            | "project_glossary_clear"
+            | "save_game_aes_key"
+            | "save_manual_translations"
+            | "save_characters_and_glossary"
+            | "delete_translation"
+            | "table_import"
+            | "import_install"
+            | "urm_toggle"
+            | "localize_ui_images"
+            | "restore_ui_images"
+    )
+}
+
+fn mutation_busy_response() -> Value {
+    json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR })
+}
+
+/// Persist a Settings mutation as one transaction: if the file write fails,
+/// restore the in-memory value so the UI never reports success with split state.
+fn persist_settings(st: &mut Settings, path: &Path, previous: Settings) -> Result<(), String> {
+    if let Err(error) = st.save(path) {
+        *st = previous;
+        return Err(format!("Не удалось сохранить настройки: {error}"));
+    }
+    Ok(())
+}
 
 fn open_in_shell(target: &str) -> Value {
     #[cfg(target_os = "windows")]
@@ -256,6 +301,17 @@ pub async fn api_dispatch(
     method: String,
     args: Vec<Value>,
 ) -> Result<Value, String> {
+    // Async pipeline commands take this guard inside their own arm and move it
+    // into the spawned task. All synchronous writers are serialized right here.
+    let mut mutation_guard = if is_exclusive_mutation_method(&method) {
+        let Some(guard) = state.try_begin_run() else {
+            return Ok(mutation_busy_response());
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
     let out = match method.as_str() {
         "init" => handle_init(&state),
         "close_action" => match arg_str(&args, 0).unwrap_or_default().as_str() {
@@ -277,11 +333,15 @@ pub async fn api_dispatch(
         "detect" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let mut res = run_blocking_io(|| {
-                let res = detect_game(Path::new(&path));
+                let mut res = detect_game(Path::new(&path));
                 if res.ok {
-                    let mut st = state.settings.lock().expect("settings lock");
+                    let mut st = crate::lock_unpoisoned(&state.settings);
+                    let previous = st.clone();
                     st.game_dir = res.path.clone();
-                    let _ = st.save(&state.paths.settings_path());
+                    if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                        res.ok = false;
+                        res.error = Some(error);
+                    }
                 }
                 res
             });
@@ -303,7 +363,7 @@ pub async fn api_dispatch(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let mut guard = state.active_styles.lock().expect("styles lock");
+            let mut guard = crate::lock_unpoisoned(&state.active_styles);
             *guard = list;
             let rating = state.age_rating();
             let prompt_preview = build_styles_prompt(&guard, rating);
@@ -313,9 +373,12 @@ pub async fn api_dispatch(
         "set_age_rating" => {
             let raw = arg_str(&args, 0).unwrap_or_else(|| "18+".into());
             let parsed = AgeRating::from_str_lossy(&raw);
-            let mut st = state.settings.lock().expect("settings lock");
+            let mut st = crate::lock_unpoisoned(&state.settings);
+            let previous = st.clone();
             st.age_rating = parsed.as_str().to_string();
-            let _ = st.save(&state.paths.settings_path());
+            if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
             json!({ "ok": true, "rating": parsed.as_str() })
         }
         "set_api_key" => run_blocking_io(|| handle_set_api_key(&state, &args)),
@@ -325,6 +388,7 @@ pub async fn api_dispatch(
         "download_machine" => run_blocking_io(|| handle_download_machine(app.clone(), &state)),
         "cancel_task" => {
             state.cancel_flag.store(true, Ordering::SeqCst);
+            state.download_cancel_flag.store(true, Ordering::SeqCst);
             unload_llama_if_unused(&state).await;
             json!({ "ok": true })
         }
@@ -362,8 +426,8 @@ pub async fn api_dispatch(
         "play_game" => handle_play_game(&args),
         "overlay_status" => {
             let ocr = check_ocr_assets(&state.paths.resources_dir);
-            let st = state.settings.lock().expect("settings lock").clone();
-            let snap = state.live_overlay.snapshot.lock().expect("snap lock").clone();
+            let st = crate::lock_unpoisoned(&state.settings).clone();
+            let snap = crate::lock_unpoisoned(&state.live_overlay.snapshot).clone();
             json!({
                 "windows": snap.windows,
                 "running": snap.running,
@@ -399,7 +463,8 @@ pub async fn api_dispatch(
         "overlay_cmd" => {
             let cmd = arg_str(&args, 0).unwrap_or_default();
             if cmd.starts_with("mark?list=") {
-                let mut st = state.settings.lock().expect("settings lock");
+                let mut st = crate::lock_unpoisoned(&state.settings);
+                let previous = st.clone();
                 if let Some(exe) = state
                     .live_overlay
                     .snapshot
@@ -413,7 +478,9 @@ pub async fn api_dispatch(
                     } else if cmd.contains("always") && !st.live_always.contains(&exe) {
                         st.live_always.push(exe);
                     }
-                    let _ = st.save(&state.paths.settings_path());
+                    if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                        return Ok(json!({ "ok": false, "error": error }));
+                    }
                     json!({ "ok": true })
                 } else {
                     json!({ "ok": false, "error": "Активное окно игры ещё не определено" })
@@ -428,7 +495,7 @@ pub async fn api_dispatch(
         "overlay_settings" => {
             let patch = args.first().cloned().unwrap_or(Value::Null);
             let res = run_blocking_io(|| handle_save_settings(&state, patch));
-            let st = state.settings.lock().expect("settings lock");
+            let st = crate::lock_unpoisoned(&state.settings);
             state
                 .live_overlay
                 .update_visual_prefs(st.live_opacity, st.live_font_scale);
@@ -464,9 +531,12 @@ pub async fn api_dispatch(
         }
         "overlay_autostart" => {
             let enabled = arg_bool(&args, 0, false);
-            let mut st = state.settings.lock().expect("settings lock");
+            let mut st = crate::lock_unpoisoned(&state.settings);
+            let previous = st.clone();
             st.live_autostart = enabled;
-            let _ = st.save(&state.paths.settings_path());
+            if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
             json!({ "ok": true })
         }
         "overlay_panel_ready" => {
@@ -489,15 +559,18 @@ pub async fn api_dispatch(
             run_blocking_io(|| handle_models_disk_delete(&state, &args))
         }
         "library_folders" => {
-            let st = state.settings.lock().expect("settings lock");
+            let st = crate::lock_unpoisoned(&state.settings);
             json!(st.library_folders)
         }
         "library_add_folder" => {
             if let Some(s) = pick_folder_async(&app).await {
-                let mut st = state.settings.lock().expect("settings lock");
+                let mut st = crate::lock_unpoisoned(&state.settings);
                 if !st.library_folders.contains(&s) {
+                    let previous = st.clone();
                     st.library_folders.push(s);
-                    let _ = st.save(&state.paths.settings_path());
+                    if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                        return Ok(json!({ "ok": false, "error": error }));
+                    }
                 }
                 json!({ "ok": true })
             } else {
@@ -506,9 +579,12 @@ pub async fn api_dispatch(
         }
         "library_remove_folder" => {
             let target = arg_str(&args, 0).unwrap_or_default();
-            let mut st = state.settings.lock().expect("settings lock");
+            let mut st = crate::lock_unpoisoned(&state.settings);
+            let previous = st.clone();
             st.library_folders.retain(|x| x != &target);
-            let _ = st.save(&state.paths.settings_path());
+            if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
             json!({ "ok": true })
         }
         "library_cached" => {
@@ -528,7 +604,7 @@ pub async fn api_dispatch(
             }
         }
         "library" => {
-            let st = state.settings.lock().expect("settings lock").clone();
+            let st = crate::lock_unpoisoned(&state.settings).clone();
             let pdir = state.paths.projects_dir.clone();
             let games = tokio::task::spawn_blocking(move || {
                 LibraryScanner::scan_with_projects(&st, Some(&pdir))
@@ -561,10 +637,13 @@ pub async fn api_dispatch(
                 match run_blocking_io(|| LibraryScanner::inspect_folder(Path::new(&raw_path), true)) {
                     None => json!({ "ok": false, "error": "В выбранной папке не найдены файлы игры или .exe." }),
                     Some(insp) => {
-                        let mut st = state.settings.lock().expect("settings lock");
+                        let mut st = crate::lock_unpoisoned(&state.settings);
                         if !st.library_manual.contains(&insp.path) {
+                            let previous = st.clone();
                             st.library_manual.push(insp.path.clone());
-                            let _ = st.save(&state.paths.settings_path());
+                            if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                                return Ok(json!({ "ok": false, "error": error }));
+                            }
                         }
                         json!({
                             "ok": true,
@@ -587,26 +666,35 @@ pub async fn api_dispatch(
         }
         "library_hide" => {
             let p = arg_str(&args, 0).unwrap_or_default();
-            let mut st = state.settings.lock().expect("settings lock");
+            let mut st = crate::lock_unpoisoned(&state.settings);
             if !st.library_hidden.contains(&p) {
+                let previous = st.clone();
                 st.library_hidden.push(p);
-                let _ = st.save(&state.paths.settings_path());
+                if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                    return Ok(json!({ "ok": false, "error": error }));
+                }
             }
             json!({ "ok": true })
         }
         "library_unhide" => {
             let p = arg_str(&args, 0).unwrap_or_default().to_lowercase();
-            let mut st = state.settings.lock().expect("settings lock");
+            let mut st = crate::lock_unpoisoned(&state.settings);
+            let previous = st.clone();
             st.library_hidden.retain(|x| x.to_lowercase() != p);
-            let _ = st.save(&state.paths.settings_path());
+            if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
             json!({ "ok": true })
         }
         "library_forget" => {
             let p = arg_str(&args, 0).unwrap_or_default().to_lowercase();
-            let mut st = state.settings.lock().expect("settings lock");
+            let mut st = crate::lock_unpoisoned(&state.settings);
+            let previous = st.clone();
             st.library_manual.retain(|x| x.to_lowercase() != p);
             st.library_hidden.retain(|x| x.to_lowercase() != p);
-            let _ = st.save(&state.paths.settings_path());
+            if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                return Ok(json!({ "ok": false, "error": error }));
+            }
             json!({ "ok": true })
         }
         "glossary_list" => {
@@ -674,8 +762,10 @@ pub async fn api_dispatch(
             }
         }
         "queue_get" => {
-            let q = run_blocking_io(|| QueueManager::load(&state.paths.queue_path()));
-            json!({ "ok": true, "queue": q })
+            match run_blocking_io(|| QueueManager::load(&state.paths.queue_path())) {
+                Ok(q) => json!({ "ok": true, "queue": q }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
         }
         "queue_add" => {
             let path = arg_str(&args, 0).unwrap_or_default();
@@ -816,7 +906,7 @@ pub async fn api_dispatch(
         "preview" => {
             let opts = args.first().cloned().unwrap_or(Value::Null);
             let Some(run_guard) = state.try_begin_run() else {
-                return Ok(json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR }));
+                return Ok(mutation_busy_response());
             };
             if let Err(error) = validate_pipeline_cloud_binding(&state, &opts) {
                 return Ok(json!({ "ok": false, "error": error }));
@@ -836,7 +926,7 @@ pub async fn api_dispatch(
         "start" => {
             let opts = args.first().cloned().unwrap_or(Value::Null);
             let Some(run_guard) = state.try_begin_run() else {
-                return Ok(json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR }));
+                return Ok(mutation_busy_response());
             };
             if let Err(error) = validate_pipeline_cloud_binding(&state, &opts) {
                 return Ok(json!({ "ok": false, "error": error }));
@@ -908,7 +998,7 @@ pub async fn api_dispatch(
             let src = arg_str(&args, 0).unwrap_or_default();
             let cur = arg_str(&args, 1).unwrap_or_default();
             let spk = arg_str(&args, 2).unwrap_or_default();
-            let st = state.settings.lock().expect("settings lock").clone();
+            let st = crate::lock_unpoisoned(&state.settings).clone();
             if st.mode == "machine" {
                 match run_blocking_io(|| {
                     OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir)
@@ -931,7 +1021,7 @@ pub async fn api_dispatch(
                 }
                 let out_var = match resolve_llm_endpoint(&state, &opts).await {
                     Ok(ep) => {
-                        let styles = state.active_styles.lock().expect("styles lock").clone();
+                        let styles = crate::lock_unpoisoned(&state.active_styles).clone();
                         let sys = build_translation_system_prompt(&styles, state.age_rating(), &[]);
                         let user_p = format!(
                             "Give 2 distinct Russian localization variants for game line (Speaker: {spk}, Current: {cur}):\n{src}\n\
@@ -1117,54 +1207,67 @@ pub async fn api_dispatch(
             }
             res
         }),
+        "batch_replace_preview" => {
+            let path = arg_str(&args, 0).unwrap_or_default();
+            let find_text = arg_str(&args, 1).unwrap_or_default();
+            let replace_text = arg_str(&args, 2).unwrap_or_default();
+            let match_case = arg_bool(&args, 3, false);
+            if find_text.is_empty() {
+                json!({ "ok": false, "error": "Пустой запрос поиска" })
+            } else if let Some(proj_dir) =
+                run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
+                && let Ok(proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
+            {
+                let hits = plan_batch_replace(&proj, &find_text, &replace_text, match_case);
+                batch_replace_preview_json(&hits)
+            } else {
+                json!({ "ok": false, "error": "Проект не найден" })
+            }
+        }
         "batch_replace_strings" => {
             let path = arg_str(&args, 0).unwrap_or_default();
             let find_text = arg_str(&args, 1).unwrap_or_default();
             let replace_text = arg_str(&args, 2).unwrap_or_default();
             let apply_to_game = arg_bool(&args, 3, true);
             let match_case = arg_bool(&args, 4, false);
+            let confirmed = arg_bool(&args, 5, false);
+            let expected_count = args.get(6).and_then(Value::as_i64);
             if find_text.is_empty() {
                 json!({ "ok": false, "error": "Пустой запрос поиска" })
+            } else if !confirmed {
+                json!({
+                    "ok": false,
+                    "requires_confirmation": true,
+                    "error": "Сначала покажите предварительный просмотр и подтвердите замену."
+                })
             } else if let Some(proj_dir) =
                 run_blocking_io(|| TranslationProject::find_project_dir(&state.paths.projects_dir, &path))
                 && let Ok(mut proj) = run_blocking_io(|| TranslationProject::load(&proj_dir))
             {
-                let re_opt = if match_case {
-                    None
-                } else {
-                    RegexBuilder::new(&regex::escape(&find_text))
-                        .case_insensitive(true)
-                        .build()
-                        .ok()
-                };
-                let mut count = 0usize;
-                for e in &mut proj.entries {
-                    let updated = if match_case {
-                        if e.translation.contains(&find_text) {
-                            Some(e.translation.replace(&find_text, &replace_text))
-                        } else {
-                            None
-                        }
-                    } else if let Some(ref re) = re_opt
-                        && re.is_match(&e.translation)
-                    {
-                        Some(
-                            re.replace_all(&e.translation, regex::NoExpand(replace_text.as_str()))
-                                .into_owned(),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(new_tr) = updated {
-                        e.translation = new_tr;
-                        e.status = if e.translation.trim().is_empty() {
+                let hits = plan_batch_replace(&proj, &find_text, &replace_text, match_case);
+                if let Some(expected) = expected_count
+                    && expected != hits.len() as i64
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "stale": true,
+                        "replaced_count": hits.len(),
+                        "error": "Проект изменился после предварительного просмотра. Покажите замену ещё раз."
+                    }));
+                }
+                if hits.is_empty() {
+                    return Ok(json!({ "ok": true, "replaced_count": 0, "replaced": 0 }));
+                }
+                for hit in &hits {
+                    let e = &mut proj.entries[hit.index];
+                    e.translation = hit.after.clone();
+                    e.status = if e.translation.trim().is_empty() {
                             "empty".into()
                         } else {
                             "manual".into()
                         };
-                        count += 1;
-                    }
                 }
+                let count = hits.len();
                 if let Err(err) = run_blocking_io(|| proj.save(&proj_dir)) {
                     return Ok(json!({ "ok": false, "error": err.to_string() }));
                 }
@@ -1177,7 +1280,12 @@ pub async fn api_dispatch(
                         "error": format!("Заменено {count} строк в проекте, но внедрение в игру не удалось: {err}")
                     }));
                 }
-                json!({ "ok": true, "replaced_count": count, "replaced": count })
+                json!({
+                    "ok": true,
+                    "replaced_count": count,
+                    "replaced": count,
+                    "manual_affected": hits.iter().filter(|hit| hit.was_manual).count()
+                })
             } else {
                 json!({ "ok": false, "error": "Проект не найден" })
             }
@@ -1208,7 +1316,12 @@ pub async fn api_dispatch(
                         count += 1;
                     }
                 }
-                let _ = run_blocking_io(|| proj.save(&proj_dir));
+                if let Err(err) = run_blocking_io(|| proj.save(&proj_dir)) {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("Не удалось сохранить project.json: {err}")
+                    }));
+                }
                 if count > 0
                     && let Err(err) = run_blocking_io(|| reinject_project(&state, &proj_dir, &proj))
                 {
@@ -1439,7 +1552,7 @@ pub async fn api_dispatch(
                 m.insert("mode".into(), Value::String(mode));
             }
             let Some(run_guard) = state.try_begin_run() else {
-                return Ok(json!({ "ok": false, "busy": true, "error": RUN_BUSY_ERROR }));
+                return Ok(mutation_busy_response());
             };
             if let Err(error) = validate_pipeline_cloud_binding(&state, &opts) {
                 return Ok(json!({ "ok": false, "error": error }));
@@ -1643,9 +1756,12 @@ pub async fn api_dispatch(
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
             } else {
-                let mut st = state.settings.lock().expect("settings lock");
+                let mut st = crate::lock_unpoisoned(&state.settings);
+                let previous = st.clone();
                 st.local_custom_model = picked;
-                let _ = st.save(&state.paths.settings_path());
+                if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                    return Ok(json!({ "ok": false, "error": error }));
+                }
                 json!({ "ok": true, "custom_model": st.local_custom_model, "message": "Пользовательская GGUF-модель выбрана!" })
             }
         }
@@ -1682,7 +1798,7 @@ pub async fn api_dispatch(
                             }
                         }
                     }
-                    let saved_game = state.settings.lock().expect("settings lock").game_dir.clone();
+                    let saved_game = crate::lock_unpoisoned(&state.settings).game_dir.clone();
                     let game_exists = !saved_game.is_empty() && Path::new(&saved_game).is_dir();
                     json!({
                         "ok": true,
@@ -1834,7 +1950,11 @@ pub async fn api_dispatch(
             let app_clone = app.clone();
             let progress_app = app_clone.clone();
             let game_root = canonical_game.clone();
+            let Some(run_guard) = mutation_guard.take() else {
+                return Ok(mutation_busy_response());
+            };
             tauri::async_runtime::spawn(async move {
+                let _mutation_guard = run_guard;
                 let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     install_import_archive(
                         &staged_import.path,
@@ -1898,14 +2018,20 @@ pub async fn api_dispatch(
             let game_path = arg_str(&args, 0).unwrap_or_default();
             let reset = arg_bool(&args, 1, false);
             if reset {
-                let mut st = state.settings.lock().expect("settings lock");
+                let mut st = crate::lock_unpoisoned(&state.settings);
+                let previous = st.clone();
                 st.library_covers.remove(&game_path);
-                let _ = st.save(&state.paths.settings_path());
+                if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                    return Ok(json!({ "ok": false, "error": error }));
+                }
                 json!({ "ok": true })
             } else if let Some(img) = pick_file_async(&app, Some("Images"), &["png", "jpg", "jpeg", "webp"]).await {
-                let mut st = state.settings.lock().expect("settings lock");
+                let mut st = crate::lock_unpoisoned(&state.settings);
+                let previous = st.clone();
                 st.library_covers.insert(game_path, img);
-                let _ = st.save(&state.paths.settings_path());
+                if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+                    return Ok(json!({ "ok": false, "error": error }));
+                }
                 json!({ "ok": true })
             } else {
                 json!({ "ok": false })
@@ -2047,6 +2173,93 @@ pub async fn api_dispatch(
     };
 
     Ok(out)
+}
+
+#[derive(Debug)]
+struct BatchReplaceHit {
+    index: usize,
+    id: String,
+    before: String,
+    after: String,
+    was_manual: bool,
+}
+
+fn plan_batch_replace(
+    project: &TranslationProject,
+    find_text: &str,
+    replace_text: &str,
+    match_case: bool,
+) -> Vec<BatchReplaceHit> {
+    if find_text.is_empty() {
+        return Vec::new();
+    }
+    let re_opt = if match_case {
+        None
+    } else {
+        RegexBuilder::new(&regex::escape(find_text))
+            .case_insensitive(true)
+            .build()
+            .ok()
+    };
+    let mut hits = Vec::new();
+    for (index, entry) in project.entries.iter().enumerate() {
+        let updated = if match_case {
+            entry
+                .translation
+                .contains(find_text)
+                .then(|| entry.translation.replace(find_text, replace_text))
+        } else if let Some(re) = re_opt.as_ref()
+            && re.is_match(&entry.translation)
+        {
+            Some(
+                re.replace_all(&entry.translation, regex::NoExpand(replace_text))
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+        if let Some(after) = updated {
+            hits.push(BatchReplaceHit {
+                index,
+                id: entry.id.clone(),
+                before: entry.translation.clone(),
+                after,
+                was_manual: entry.status == "manual",
+            });
+        }
+    }
+    hits
+}
+
+fn preview_excerpt(text: &str, limit: usize) -> String {
+    let mut excerpt: String = text.chars().take(limit).collect();
+    if text.chars().count() > limit {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+fn batch_replace_preview_json(hits: &[BatchReplaceHit]) -> Value {
+    let samples: Vec<Value> = hits
+        .iter()
+        .take(5)
+        .map(|hit| {
+            json!({
+                "number": hit.index + 1,
+                "id": hit.id,
+                "before": preview_excerpt(&hit.before, 180),
+                "after": preview_excerpt(&hit.after, 180),
+                "manual": hit.was_manual,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "replaced_count": hits.len(),
+        "manual_affected": hits.iter().filter(|hit| hit.was_manual).count(),
+        "samples": samples,
+        "truncated": hits.len() > samples.len()
+    })
 }
 
 const MAX_IMPORT_ENTRIES: usize = 20_000;
@@ -2499,7 +2712,7 @@ fn install_import_archive(
 }
 
 fn handle_init(state: &AppState) -> Value {
-    let settings = state.settings.lock().expect("settings lock").clone();
+    let settings = crate::lock_unpoisoned(&state.settings).clone();
     let presets = built_in_presets(&state.paths.models_dir);
     let providers = built_in_providers();
     let machine = check_opus_mt_status(&state.paths.models_dir);
@@ -2526,31 +2739,47 @@ fn handle_init(state: &AppState) -> Value {
 }
 
 fn handle_save_settings(state: &AppState, patch: Value) -> Value {
-    let mut st = state.settings.lock().expect("settings lock");
+    let mut st = crate::lock_unpoisoned(&state.settings);
     let data_dir_patch = patch.get("data_dir").and_then(|v| v.as_str()).map(String::from);
-    if let (Ok(mut base), Value::Object(map)) = (serde_json::to_value(&*st), patch) {
+    let mut updated = st.clone();
+    if let Value::Object(map) = patch {
+        let Ok(mut base) = serde_json::to_value(&*st) else {
+            return json!({ "ok": false, "error": "Не удалось подготовить настройки к сохранению" });
+        };
         if let Value::Object(ref mut base_map) = base {
             for (k, v) in map {
                 base_map.insert(k, v);
             }
         }
         match serde_json::from_value::<Settings>(base) {
-            Ok(updated) => *st = updated,
+            Ok(parsed) => updated = parsed,
             Err(e) => return json!({ "ok": false, "error": format!("Некорректный формат настроек: {e}") }),
         }
     }
+    let mut anchor_rollback: Option<(PathBuf, Settings)> = None;
     if let Some(new_dd) = &data_dir_patch {
         let anchor_path = KotodamaPaths::resolve(None).settings_path();
         if anchor_path != state.paths.settings_path() {
             let mut anchor_st = Settings::load(&anchor_path);
+            let previous_anchor = anchor_st.clone();
             anchor_st.data_dir = new_dd.clone();
-            let _ = anchor_st.save(&anchor_path);
+            if let Err(error) = anchor_st.save(&anchor_path) {
+                return json!({ "ok": false, "error": format!("Не удалось сохранить путь данных: {error}") });
+            }
+            anchor_rollback = Some((anchor_path, previous_anchor));
         }
     }
-    match st.save(&state.paths.settings_path()) {
-        Ok(_) => json!({ "ok": true, "restart_required": data_dir_patch.is_some() }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    if let Err(error) = updated.save(&state.paths.settings_path()) {
+        let rollback_error = anchor_rollback
+            .as_ref()
+            .and_then(|(path, previous)| previous.save(path).err());
+        let suffix = rollback_error
+            .map(|e| format!("; путь данных тоже не удалось откатить: {e}"))
+            .unwrap_or_default();
+        return json!({ "ok": false, "error": format!("Не удалось сохранить настройки: {error}{suffix}") });
     }
+    *st = updated;
+    json!({ "ok": true, "restart_required": data_dir_patch.is_some() })
 }
 
 fn handle_set_api_key(state: &AppState, args: &[Value]) -> Value {
@@ -2560,14 +2789,20 @@ fn handle_set_api_key(state: &AppState, args: &[Value]) -> Value {
     if !built_in_providers().iter().any(|p| p.id == provider) {
         return json!({ "ok": false, "error": "Неизвестный облачный провайдер" });
     }
-    let mut st = state.settings.lock().expect("settings lock");
+    let mut st = crate::lock_unpoisoned(&state.settings);
     let saved = if remember && !key.trim().is_empty() {
+        let previous = st.clone();
         st.cloud_keys.insert(provider, key.trim().to_string());
-        let _ = st.save(&state.paths.settings_path());
+        if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+            return json!({ "ok": false, "error": error });
+        }
         true
     } else if !remember {
+        let previous = st.clone();
         st.cloud_keys.remove(&provider);
-        let _ = st.save(&state.paths.settings_path());
+        if let Err(error) = persist_settings(&mut st, &state.paths.settings_path(), previous) {
+            return json!({ "ok": false, "error": error });
+        }
         false
     } else {
         st.cloud_keys.contains_key(&provider)
@@ -2590,6 +2825,24 @@ pub(crate) fn validate_cloud_endpoint_url(base_url: &str) -> Result<(), String> 
         || parsed.password().is_some()
     {
         return Err("Endpoint URL должен быть http/https-адресом без логина и пароля".into());
+    }
+    if parsed.scheme() == "http" {
+        let is_loopback = parsed.host_str().is_some_and(|host| {
+            let host = host
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(host);
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+        if !is_loopback {
+            return Err(
+                "Небезопасный Endpoint: открытый HTTP разрешён только для localhost. Для удалённого API используйте HTTPS."
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -2634,7 +2887,7 @@ pub(crate) fn validate_saved_key_binding(
 /// Mirror the cloud part of pipeline::resolve_llm_endpoint so a caller cannot
 /// make the pipeline send a saved key to an arbitrary base_url supplied in opts.
 fn validate_pipeline_cloud_binding(state: &AppState, opts: &Value) -> Result<(), String> {
-    let settings = state.settings.lock().expect("settings lock").clone();
+    let settings = crate::lock_unpoisoned(&state.settings).clone();
     let mode = opts
         .get("mode")
         .and_then(Value::as_str)
@@ -2668,7 +2921,7 @@ async fn handle_test_cloud(state: &AppState, args: &[Value]) -> Value {
         return json!({ "ok": false, "error": error });
     }
     if key.trim().is_empty() {
-        let st = state.settings.lock().expect("settings lock");
+        let st = crate::lock_unpoisoned(&state.settings);
         if let Err(error) = validate_saved_key_binding(&st, &provider_id, &base_url, &key) {
             return json!({ "ok": false, "error": error });
         }
@@ -2693,7 +2946,7 @@ async fn handle_list_models(state: &AppState, args: &[Value]) -> Value {
         return json!({ "ok": false, "error": error });
     }
     if key.trim().is_empty() {
-        let st = state.settings.lock().expect("settings lock");
+        let st = crate::lock_unpoisoned(&state.settings);
         if let Err(error) = validate_saved_key_binding(&st, &provider_id, &base_url, &key) {
             return json!({ "ok": false, "error": error });
         }
@@ -3075,7 +3328,7 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
     let part_path = gguf_dir.join(format!("{}.part", preset.filename));
     let log_path = state.paths.logs_dir.join("kotodama.log").display().to_string();
     let task_key = format!("local:{}", preset.id);
-    let cancel = state.cancel_flag.clone();
+    let cancel = state.download_cancel_flag.clone();
     cancel.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
@@ -3310,7 +3563,7 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
 
 fn handle_download_machine(app: AppHandle, state: &AppState) -> Value {
     let target_dir = state.paths.models_dir.join("opus-mt-en-ru-onnx");
-    let cancel = state.cancel_flag.clone();
+    let cancel = state.download_cancel_flag.clone();
     cancel.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
@@ -3452,7 +3705,7 @@ fn handle_download_machine(app: AppHandle, state: &AppState) -> Value {
 }
 
 pub(crate) async fn handle_overlay_start(state: &AppState) -> Value {
-    let st = state.settings.lock().expect("settings lock").clone();
+    let st = crate::lock_unpoisoned(&state.settings).clone();
     let effective_mode = if st.live_mode == "auto" {
         st.mode.as_str()
     } else {
@@ -3486,7 +3739,7 @@ pub(crate) async fn handle_overlay_start(state: &AppState) -> Value {
             Ok(ep) => ep,
             Err(e) => return json!({ "ok": false, "error": e.to_string() }),
         };
-        let styles = state.active_styles.lock().expect("styles lock").clone();
+        let styles = crate::lock_unpoisoned(&state.active_styles).clone();
         let sys = build_translation_system_prompt(&styles, state.age_rating(), &[]);
         let client = state.llm_client.clone();
         let rt_handle = tokio::runtime::Handle::current();
@@ -3551,11 +3804,11 @@ fn set_overlay_hotkeys(state: &AppState, patch: &Value) -> Result<Value, String>
     if specs[0] == specs[1] || specs[0] == specs[2] || specs[1] == specs[2] {
         return Err("Одно и то же сочетание назначено нескольким действиям. Выберите разные.".into());
     }
+    let previous = st.clone();
     st.live_hotkey_toggle = labels[0].clone();
     st.live_hotkey_now = labels[1].clone();
     st.live_hotkey_region = labels[2].clone();
-    st.save(&state.paths.settings_path())
-        .map_err(|e| format!("Не удалось сохранить сочетания клавиш: {e}"))?;
+    persist_settings(&mut st, &state.paths.settings_path(), previous)?;
     Ok(json!({
         "ok": true,
         "hotkeys": {
@@ -3998,5 +4251,143 @@ mod tests {
         );
         assert!(validate_cloud_endpoint_url("https://api.deepseek.com/v1").is_ok());
         assert!(validate_cloud_endpoint_url("file:///C:/secret").is_err());
+        for local in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(validate_cloud_endpoint_url(local).is_ok(), "{local} is loopback");
+        }
+        for insecure in [
+            "http://api.deepseek.com/v1",
+            "http://192.168.1.20:1234/v1",
+            "http://localhost.evil.example/v1",
+        ] {
+            assert!(
+                validate_cloud_endpoint_url(insecure).is_err(),
+                "{insecure} must require HTTPS"
+            );
+        }
+    }
+
+    #[test]
+    fn exclusive_guard_covers_synchronous_file_writers() {
+        for method in [
+            "font_fix",
+            "font_restore",
+            "restore",
+            "import_project_csv",
+            "import_missed_strings",
+            "save_project_string",
+            "batch_replace_strings",
+            "glossary_apply_to_project",
+            "extract_project",
+            "project_glossary_add",
+            "project_glossary_replace",
+            "project_glossary_delete",
+            "project_glossary_clear",
+            "save_manual_translations",
+            "save_characters_and_glossary",
+            "delete_translation",
+            "table_import",
+            "import_install",
+            "urm_toggle",
+            "localize_ui_images",
+            "restore_ui_images",
+        ] {
+            assert!(
+                is_exclusive_mutation_method(method),
+                "{method} must be serialized with preview/start runs"
+            );
+        }
+        // These either are read-only, are separate OS/model tasks, or manage
+        // their own guard (preview/start/run_start take a guard in the arm).
+        for method in [
+            "init",
+            "get_project_strings",
+            "cancel_task",
+            "preview",
+            "start",
+            "run_start",
+            "save_settings",
+            "queue_add",
+        ] {
+            assert!(!is_exclusive_mutation_method(method), "{method} is not a sync writer");
+        }
+    }
+
+    fn batch_test_entry(id: &str, translation: &str, status: &str) -> kotodama_core::ProjectEntry {
+        kotodama_core::ProjectEntry {
+            id: id.into(),
+            source: "source".into(),
+            translation: translation.into(),
+            speaker: None,
+            kind: "dialogue".into(),
+            scene: "test".into(),
+            status: status.into(),
+            params_sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn batch_replace_preview_is_side_effect_free_and_counts_manual_rows() {
+        let project = TranslationProject {
+            entries: vec![
+                batch_test_entry("a", "Hello WORLD", "ai"),
+                batch_test_entry("b", "hello world", "manual"),
+                batch_test_entry("c", "Nothing here", "manual"),
+                batch_test_entry("d", "world one", "ai"),
+            ],
+            ..TranslationProject::default()
+        };
+        let hits = plan_batch_replace(&project, "world", "земля", false);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].after, "Hello земля");
+        assert_eq!(hits[1].after, "hello земля");
+        assert!(hits[1].was_manual);
+        assert_eq!(hits[2].after, "земля one");
+        // Preview must only plan; the project stays untouched until commit.
+        assert_eq!(project.entries[0].translation, "Hello WORLD");
+        assert_eq!(project.entries[1].translation, "hello world");
+
+        let case_sensitive = plan_batch_replace(&project, "world", "земля", true);
+        assert_eq!(case_sensitive.len(), 2);
+        let preview = batch_replace_preview_json(&hits);
+        assert_eq!(preview["replaced_count"], 3);
+        assert_eq!(preview["manual_affected"], 1);
+        assert_eq!(preview["samples"].as_array().unwrap().len(), 3);
+        assert_eq!(preview["truncated"], false);
+    }
+
+    #[test]
+    fn batch_replace_preview_caps_examples_and_escapes_replacement_literals() {
+        let entries: Vec<_> = (0..7)
+            .map(|i| batch_test_entry(&format!("id-{i}"), "foo foo", "ai"))
+            .collect();
+        let project = TranslationProject { entries, ..TranslationProject::default() };
+        let hits = plan_batch_replace(&project, "foo", "$1", false);
+        assert_eq!(hits.len(), 7);
+        assert!(hits.iter().all(|hit| hit.after == "$1 $1"));
+        let preview = batch_replace_preview_json(&hits);
+        assert_eq!(preview["samples"].as_array().unwrap().len(), 5);
+        assert_eq!(preview["truncated"], true);
+    }
+
+    #[test]
+    fn failed_settings_save_rolls_back_the_in_memory_value() {
+        let root = unique_test_dir("settings_rollback");
+        let blocker = root.join("not_a_directory");
+        fs::write(&blocker, b"file").unwrap();
+        let bad_path = blocker.join("settings.json");
+        let mut settings = Settings::default();
+        settings.age_rating = "18+".into();
+        let before = settings.age_rating.clone();
+        let previous = settings.clone();
+        settings.age_rating = "0+".into();
+
+        let error = persist_settings(&mut settings, &bad_path, previous).unwrap_err();
+        assert!(error.contains("Не удалось сохранить настройки"), "{error}");
+        assert_eq!(settings.age_rating, before);
+        let _ = fs::remove_dir_all(&root);
     }
 }

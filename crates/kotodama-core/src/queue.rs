@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use time::OffsetDateTime;
 use kotodama_engines::detect_game;
 use serde::{Deserialize, Serialize};
@@ -35,20 +36,56 @@ pub struct QueueState {
 
 pub struct QueueManager;
 
+static QUEUE_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn queue_io_lock() -> MutexGuard<'static, ()> {
+    QUEUE_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl QueueManager {
-    pub fn load(path: &Path) -> QueueState {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<QueueState>(&s).ok())
-            .unwrap_or_default()
+    fn load_unlocked(path: &Path) -> Result<QueueState> {
+        match fs::read_to_string(path) {
+            Ok(raw) if raw.trim().is_empty() => Ok(QueueState::default()),
+            Ok(raw) => serde_json::from_str::<QueueState>(&raw)
+                .with_context(|| format!("Не удалось разобрать очередь {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(QueueState::default())
+            }
+            Err(error) => Err(error)
+                .with_context(|| format!("Не удалось прочитать очередь {}", path.display())),
+        }
     }
 
-    pub fn save(path: &Path, queue: &QueueState) -> Result<()> {
+    pub fn load(path: &Path) -> Result<QueueState> {
+        let _guard = queue_io_lock();
+        Self::load_unlocked(path)
+    }
+
+    fn save_unlocked(path: &Path, queue: &QueueState) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, serde_json::to_string_pretty(queue)?)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(queue)?;
+        let tmp = path.with_extension("json.tmp");
+        let result = (|| -> Result<()> {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    pub fn save(path: &Path, queue: &QueueState) -> Result<()> {
+        let _guard = queue_io_lock();
+        Self::save_unlocked(path, queue)
     }
 
     fn norm_key(path: &str) -> String {
@@ -64,7 +101,8 @@ impl QueueManager {
         mode: Option<&str>,
         options: Option<Value>,
     ) -> Result<(bool, QueueState)> {
-        let mut q = Self::load(queue_path);
+        let _guard = queue_io_lock();
+        let mut q = Self::load_unlocked(queue_path)?;
         let p = Path::new(game_path);
         let det = detect_game(p);
         let canonical_path = if det.ok && !det.path.is_empty() {
@@ -100,12 +138,13 @@ impl QueueManager {
             status: "pending".into(),
             error: None,
         });
-        Self::save(queue_path, &q)?;
+        Self::save_unlocked(queue_path, &q)?;
         Ok((true, q))
     }
 
     pub fn update_status(queue_path: &Path, game_path: &str, status: &str, error: &str) -> Result<QueueState> {
-        let mut q = Self::load(queue_path);
+        let _guard = queue_io_lock();
+        let mut q = Self::load_unlocked(queue_path)?;
         let key = Self::norm_key(game_path);
         if let Some(it) = q.items.iter_mut().find(|x| Self::norm_key(&x.path) == key) {
             it.status = status.to_string();
@@ -115,29 +154,52 @@ impl QueueManager {
                 Some(error.to_string())
             };
         }
-        Self::save(queue_path, &q)?;
+        Self::save_unlocked(queue_path, &q)?;
         Ok(q)
     }
 
     pub fn remove(queue_path: &Path, game_path: &str) -> Result<QueueState> {
-        let mut q = Self::load(queue_path);
+        let _guard = queue_io_lock();
+        let mut q = Self::load_unlocked(queue_path)?;
         let key = Self::norm_key(game_path);
         q.items.retain(|it| Self::norm_key(&it.path) != key);
-        Self::save(queue_path, &q)?;
+        Self::save_unlocked(queue_path, &q)?;
         Ok(q)
     }
 
     pub fn clear(queue_path: &Path) -> Result<QueueState> {
+        let _guard = queue_io_lock();
         let q = QueueState::default();
-        Self::save(queue_path, &q)?;
+        Self::save_unlocked(queue_path, &q)?;
         Ok(q)
     }
 
     pub fn set_shutdown(queue_path: &Path, enabled: bool) -> Result<QueueState> {
-        let mut q = Self::load(queue_path);
+        let _guard = queue_io_lock();
+        let mut q = Self::load_unlocked(queue_path)?;
         q.shutdown_on_finish = enabled;
-        Self::save(queue_path, &q)?;
+        Self::save_unlocked(queue_path, &q)?;
         Ok(q)
+    }
+
+    /// Called once at application startup. A worker cannot still be alive at
+    /// that point, so a persisted `running` state is a leftover from a crash,
+    /// reload, or forced exit; put the item back into the runnable queue.
+    pub fn recover_interrupted(queue_path: &Path) -> Result<usize> {
+        let _guard = queue_io_lock();
+        let mut q = Self::load_unlocked(queue_path)?;
+        let mut recovered = 0usize;
+        for item in &mut q.items {
+            if item.status == "running" {
+                item.status = "pending".into();
+                item.error = Some("Предыдущий запуск был прерван — задача снова в очереди.".into());
+                recovered += 1;
+            }
+        }
+        if recovered > 0 {
+            Self::save_unlocked(queue_path, &q)?;
+        }
+        Ok(recovered)
     }
 }
 
@@ -354,5 +416,73 @@ impl SaveSentinel {
         for old in &zips[..zips.len() - max_keep] {
             let _ = fs::remove_file(old.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_queue_path(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "kotodama_queue_{tag}_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root.join("queue.json")
+    }
+
+    #[test]
+    fn atomic_roundtrip_and_corrupt_file_is_reported_not_replaced() {
+        let path = temp_queue_path("roundtrip");
+        let (added, q) = QueueManager::add(&path, "C:/games/Alpha", None, None).unwrap();
+        assert!(added);
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(QueueManager::load(&path).unwrap().items.len(), 1);
+        assert!(!path.with_extension("json.tmp").exists());
+
+        fs::write(&path, b"{broken json").unwrap();
+        assert!(QueueManager::load(&path).is_err());
+        assert!(QueueManager::add(&path, "C:/games/Beta", None, None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{broken json");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn interrupted_running_item_is_requeued() {
+        let path = temp_queue_path("recover");
+        QueueManager::add(&path, "C:/games/Alpha", None, None).unwrap();
+        QueueManager::add(&path, "C:/games/Beta", None, None).unwrap();
+        QueueManager::update_status(&path, "C:/games/Alpha", "running", "").unwrap();
+        let recovered = QueueManager::recover_interrupted(&path).unwrap();
+        assert_eq!(recovered, 1);
+        let q = QueueManager::load(&path).unwrap();
+        assert_eq!(q.items[0].status, "pending");
+        assert!(q.items[0].error.as_deref().unwrap_or("").contains("прерван"));
+        assert_eq!(q.items[1].status, "pending");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_adds_do_not_lose_queue_items() {
+        let path = temp_queue_path("concurrent");
+        std::thread::scope(|scope| {
+            for index in 0..16 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    let game = format!("C:/games/Game{index}");
+                    let (added, _) = QueueManager::add(&path, &game, None, None).unwrap();
+                    assert!(added);
+                });
+            }
+        });
+        let q = QueueManager::load(&path).unwrap();
+        assert_eq!(q.items.len(), 16);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0usize;
@@ -38,6 +39,26 @@ fn files_identical(a: &Path, b: &Path) -> Result<bool> {
             return Ok(true);
         }
     }
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = read_chunk(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SnapshotMarker {
+    size: u64,
+    sha256: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,10 +156,20 @@ impl BackupManager {
         let Ok(raw) = fs::read_to_string(Self::snapshot_marker_path(project_dir, rel)) else {
             return false;
         };
-        let Ok(expected) = raw.trim().parse::<u64>() else {
+        let metadata = fs::metadata(snapshot).ok();
+        let Some(metadata) = metadata else {
             return false;
         };
-        fs::metadata(snapshot).map(|m| m.len()).ok() == Some(expected)
+        // Legacy markers (a bare length) cannot detect same-size corruption;
+        // new markers use a cryptographic digest as well.
+        if let Ok(expected) = raw.trim().parse::<u64>() {
+            return metadata.len() == expected;
+        }
+        let Ok(marker) = serde_json::from_str::<SnapshotMarker>(raw.trim()) else {
+            return false;
+        };
+        metadata.len() == marker.size
+            && file_sha256(snapshot).is_ok_and(|actual| actual.eq_ignore_ascii_case(&marker.sha256))
     }
 
     fn mark_snapshot_complete(project_dir: &Path, rel: &str, snapshot: &Path) -> Result<()> {
@@ -148,7 +179,11 @@ impl BackupManager {
         }
         let size = fs::metadata(snapshot)?.len();
         let tmp = marker.with_extension("ok.tmp");
-        fs::write(&tmp, size.to_string())?;
+        let body = serde_json::to_vec(&SnapshotMarker {
+            size,
+            sha256: file_sha256(snapshot)?,
+        })?;
+        fs::write(&tmp, body)?;
         if let Ok(file) = fs::File::open(&tmp) {
             let _ = file.sync_all();
         }
@@ -896,6 +931,45 @@ mod tests {
             fs::read_to_string(game_dir.join("data.json")).unwrap(),
             "healthy original"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_size_snapshot_corruption_is_rejected_by_sha256_marker() {
+        let base = std::env::temp_dir().join("kotodama_bak_test_same_size_hash");
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("data.json"), "healthy original").unwrap();
+        BackupManager::snapshot_file(&proj_dir, &game_dir, "data.json").unwrap();
+        let snapshot = BackupManager::backup_root(&proj_dir)
+            .join("files")
+            .join("data.json");
+        let mut bytes = fs::read(&snapshot).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&snapshot, bytes).unwrap();
+        assert!(!BackupManager::snapshot_marker_matches(&proj_dir, "data.json", &snapshot));
+        assert!(BackupManager::restore_game(&proj_dir, &game_dir).is_err());
+        assert_eq!(
+            fs::read_to_string(game_dir.join("data.json")).unwrap(),
+            "healthy original"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_length_only_marker_still_matches() {
+        let base = std::env::temp_dir().join("kotodama_bak_test_legacy_marker");
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let snapshot = base.join("snapshot.bin");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(&snapshot, b"legacy snapshot").unwrap();
+        let marker = BackupManager::snapshot_marker_path(&proj_dir, "data.json");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, snapshot.metadata().unwrap().len().to_string()).unwrap();
+        assert!(BackupManager::snapshot_marker_matches(&proj_dir, "data.json", &snapshot));
         let _ = fs::remove_dir_all(&base);
     }
 }
