@@ -393,6 +393,8 @@ async function boot() {
     });
     if (st.game_dir) detectGame(st.game_dir, true);
     updateRunState();
+    loadQueue();
+    updateQueueBadge();
     api().overlay_status().then((x) => {
       S.liveSt = x;
       const dot = $("#navLiveDot");
@@ -1775,7 +1777,7 @@ function primaryStartLabel() {
 }
 
 function updateRunState() {
-  const ready = !!S.game && !S.busy;
+  const ready = !!S.game && !S.busy && !S.inQueue;
   let hint = "Выберите папку с игрой.";
   let can = ready;
   if (S.game) {
@@ -2563,6 +2565,37 @@ window.onBackendEvent = (ev) => {
     }
     case "log": {
       log(ev.message, ev.level === "warning" ? "w" : ev.level === "error" ? "e" : "");
+      break;
+    }
+    case "queue_changed": {
+      S.inQueue = !!ev.running;
+      S.busy = S.inQueue;
+      S.running = S.inQueue;
+      if (ev.queue) currentQueueData = ev.queue;
+      loadQueue();
+      updateQueueBadge();
+      updateRunState();
+      break;
+    }
+    case "queue_item_started": {
+      if (ev.path) detectGame(ev.path, true).catch((err) => console.warn("Queue detect failed:", err));
+      break;
+    }
+    case "queue_finished": {
+      S.inQueue = false;
+      S.running = false;
+      S.inRun = false;
+      S.busy = false;
+      loadQueue();
+      updateQueueBadge();
+      updateRunState();
+      if (ev.cancelled) toast("Очередь русификации остановлена");
+      else if (ev.ok) toast("Очередь русификации завершена!");
+      else toast("Очередь завершена с ошибками", true);
+      if (ev.shutdown) {
+        toast("ПК выключится через 60 секунд! Для отмены перезагрузите программу.");
+        api().system_shutdown().catch((err) => console.warn("Shutdown failed:", err));
+      }
       break;
     }
     case "run_finished": finishRun(ev); break;
@@ -5039,6 +5072,10 @@ async function loadQueue() {
     const r = await api().queue_get();
     if (!r || !r.ok) return;
     currentQueueData = r.queue;
+    const wasInQueue = !!S.inQueue;
+    S.inQueue = !!r.running;
+    if (S.inQueue) { S.busy = true; S.running = true; }
+    else if (wasInQueue) { S.busy = false; S.running = false; }
     const items = r.queue.items || [];
     const emptyEl = $("#queueEmpty");
     const listEl = $("#queueList");
@@ -5112,78 +5149,22 @@ async function runQueue() {
   if (items.length === 0) {
     return toast("В очереди нет ожидающих игр!");
   }
-
-  const runBtn = $("#queueRunBtn");
-  if (runBtn) {
-    runBtn.disabled = true;
-    runBtn.innerHTML = "Выполняется очередь…";
-  }
-
-  S.inQueue = true;
-  let completedCount = 0;
-  let cancelled = false;
   try {
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      it.status = "running";
-      await api().queue_update_status(it.path, "running", "");
-      await loadQueue();
-      toast(`Русификация: ${it.title}…`);
-      try {
-        await detectGame(it.path, true);
-        S.mode = it.mode || "machine";
-        S.lastRunOk = null;
-        S.lastRunCancelled = false;
-        const res = await api().run_start(it.path, S.mode, it.options || null);
-        if (res && res.ok) {
-          S.running = true;
-          S.inRun = true;
-          S.busy = true;
-          updateRunState();
-          while (S.running) {
-            await new Promise(r => setTimeout(r, 1500));
-          }
-          if (S.lastRunCancelled) {
-            it.status = "pending";
-            await api().queue_update_status(it.path, "pending", "Остановлено пользователем");
-            cancelled = true;
-            await loadQueue();
-            break;
-          } else if (S.lastRunOk === true) {
-            it.status = "done";
-            await api().queue_update_status(it.path, "done", "");
-            completedCount++;
-          } else {
-            it.status = "error";
-            await api().queue_update_status(it.path, "error", "Ошибка во время перевода");
-          }
-        } else {
-          it.status = "error";
-          await api().queue_update_status(it.path, "error", (res && res.error) || "Ошибка запуска");
-        }
-      } catch (err) {
-        it.status = "error";
-        await api().queue_update_status(it.path, "error", String(err));
-      }
-      await loadQueue();
+    // The Rust worker owns the queue and its RunGuard. It survives WebView
+    // reloads and reports progress through queue_changed / queue_finished.
+    const res = await api().queue_run();
+    if (!res || !res.ok) {
+      return toast((res && res.error) || "Не удалось запустить очередь", true);
     }
-  } finally {
-    S.inQueue = false;
+    S.inQueue = true;
+    S.busy = true;
+    S.running = true;
+    updateRunState();
     await loadQueue();
-    if (runBtn) {
-      runBtn.disabled = !((currentQueueData && currentQueueData.items) || []).some((it) => it.status === "pending");
-      runBtn.innerHTML = '<span class="i" data-icon="play"></span>Запустить очередь';
-      paintIcons(runBtn);
-    }
-    paintIcons($("#queueList"));
-  }
-
-  toast(cancelled ? "Очередь русификации остановлена" : "Очередь русификации завершена!");
-  updateQueueBadge();
-
-  if (currentQueueData.shutdown_on_finish && completedCount > 0 && !cancelled) {
-    toast("ПК выключится через 60 секунд! Для отмены перезагрузите программу.");
-    try { await api().system_shutdown(); } catch (err) { console.warn("Shutdown failed:", err); }
+    updateQueueBadge();
+  } catch (err) {
+    toast("Не удалось запустить очередь: " + err, true);
+    await loadQueue();
   }
 }
 

@@ -2,6 +2,7 @@
 
 mod bridge;
 mod pipeline;
+mod queue_runner;
 mod updater;
 
 use std::fs;
@@ -38,6 +39,10 @@ pub struct AppState {
     pub cancel_flag: Arc<AtomicBool>,
     /// Model downloads must be cancellable independently from translation runs.
     pub download_cancel_flag: Arc<AtomicBool>,
+    /// True while a backend queue worker owns the queue and the pipeline guard.
+    pub queue_running: Arc<AtomicBool>,
+    /// At most one model download may own the shared .part files at a time.
+    pub download_active: Arc<AtomicBool>,
     /// True while a translation run or preview owns the pipeline. Shared with task clones.
     #[cfg(not(test))]
     pub run_active: Arc<AtomicBool>,
@@ -105,6 +110,8 @@ impl AppState {
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             download_cancel_flag: Arc::new(AtomicBool::new(false)),
+            queue_running: Arc::new(AtomicBool::new(false)),
+            download_active: Arc::new(AtomicBool::new(false)),
             #[cfg(not(test))]
             run_active: Arc::new(AtomicBool::new(false)),
             live_overlay: Arc::new(LiveOverlayController::new()),
@@ -121,6 +128,8 @@ impl AppState {
             llama_server: self.llama_server.clone(),
             cancel_flag: self.cancel_flag.clone(),
             download_cancel_flag: self.download_cancel_flag.clone(),
+            queue_running: self.queue_running.clone(),
+            download_active: self.download_active.clone(),
             #[cfg(not(test))]
             run_active: self.run_active.clone(),
             live_overlay: self.live_overlay.clone(),
@@ -139,6 +148,12 @@ impl AppState {
             // new field; they share one test-only flag so exclusivity is still covered.
             RunGuard::try_acquire(test_run_active_flag())
         }
+    }
+
+    /// At most one model download at a time: two tasks must never write the
+    /// same `.part` file (a second writer could corrupt the resume tail).
+    pub(crate) fn try_begin_download(&self) -> Option<RunGuard> {
+        RunGuard::try_acquire(&self.download_active)
     }
 
     pub fn age_rating(&self) -> AgeRating {

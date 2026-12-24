@@ -815,20 +815,31 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
     Ok(())
 }
 
-pub async fn run_translation_pipeline(app: AppHandle, state: &AppState, opts: Value) {
+/// Returns `Ok(true)` when the translation completed, `Ok(false)` when it was
+/// cancelled by the user, and `Err` when the run failed. The corresponding
+/// `run_finished` event is emitted in every case.
+pub async fn run_translation_pipeline(
+    app: AppHandle,
+    state: &AppState,
+    opts: Value,
+) -> Result<bool> {
     let res = run_translation_inner(app.clone(), state, opts).await;
     unload_llama_if_unused(state).await;
-    if let Err(e) = res {
-        emit(
-            &app,
-            json!({
-                "type": "run_finished",
-                "success": false,
-                "cancelled": false,
-                "injected": false,
-                "errors": [e.to_string()],
-            }),
-        );
+    match res {
+        Ok(()) => Ok(!state.cancel_flag.load(Ordering::SeqCst)),
+        Err(e) => {
+            emit(
+                &app,
+                json!({
+                    "type": "run_finished",
+                    "success": false,
+                    "cancelled": false,
+                    "injected": false,
+                    "errors": [e.to_string()],
+                }),
+            );
+            Err(e)
+        }
     }
 }
 
@@ -3195,6 +3206,8 @@ mod tests {
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             download_cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_overlay: Arc::new(crate::LiveOverlayController::new()),
         }
     }
@@ -3674,6 +3687,8 @@ mod tests {
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             download_cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_overlay: Arc::new(crate::LiveOverlayController::new()),
         };
         let game_a_path = game_a.display().to_string();
@@ -3754,6 +3769,8 @@ mod tests {
             llama_server: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             download_cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_overlay: Arc::new(crate::LiveOverlayController::new()),
         };
         let path = game.display().to_string();

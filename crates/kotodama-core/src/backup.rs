@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -373,6 +373,18 @@ impl BackupManager {
             bail!("Backup manifest not found: {}", manifest_path.display());
         }
         let mut manifest = Self::try_load_manifest(project_dir, game_dir)?;
+        if !manifest.game_dir.trim().is_empty() {
+            let recorded = Path::new(&manifest.game_dir);
+            let left = fs::canonicalize(recorded).unwrap_or_else(|_| recorded.to_path_buf());
+            let right = fs::canonicalize(game_dir).unwrap_or_else(|_| game_dir.to_path_buf());
+            if left != right {
+                bail!(
+                    "Backup manifest belongs to {}, not {}",
+                    manifest.game_dir,
+                    game_dir.display()
+                );
+            }
+        }
         let files_dir = Self::backup_root(project_dir).join("files");
         // Migrate the legacy shape where a pre-existing file was listed only in
         // added_files even though backup_copy_if_missing had made a snapshot.
@@ -471,6 +483,39 @@ impl BackupManager {
         Ok(added)
     }
 
+    /// Replace a file via a temp file in the same directory and an atomic rename.
+    /// A crash can leave the old target intact or the complete new file, never a
+    /// half-copied target.
+    fn replace_file_atomically(src: &Path, dst: &Path) -> Result<()> {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let name = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dst.with_file_name(format!(
+            ".{name}.kotodama-restore-{}-{stamp}.tmp",
+            std::process::id()
+        ));
+        let result = (|| -> Result<()> {
+            fs::copy(src, &tmp)?;
+            if let Ok(file) = fs::File::open(&tmp) {
+                let _ = file.sync_all();
+            }
+            fs::rename(&tmp, dst)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
     /// Restore modified files from snapshot and remove Kotodama-created files.
     pub fn restore_game(project_dir: &Path, game_dir: &Path) -> Result<(usize, usize)> {
         // Recover orphan snapshots and promote legacy added+snapshot entries
@@ -481,51 +526,131 @@ impl BackupManager {
         let files_dir = Self::backup_root(project_dir).join("files");
         let mut restored = 0usize;
         let mut removed = 0usize;
-
-        for rel in &manifest.modified_files {
-            let norm = Self::safe_backup_rel(rel)?;
-            let bak = files_dir.join(&norm);
-            let target = game_dir.join(&norm);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if fs::copy(&bak, &target).is_err() {
-                bail!("Failed to restore backup for: {rel}");
-            }
-            restored += 1;
+        // If any operation fails part-way, these copies let us put the game
+        // back exactly as it was before restore started.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let rollback_dir = Self::backup_root(project_dir)
+            .join("tmp")
+            .join(format!("restore-{}-{stamp}", std::process::id()));
+        struct RollbackEntry {
+            target: PathBuf,
+            existed: bool,
+            copy: Option<PathBuf>,
         }
+        let mut rollback_entries: Vec<RollbackEntry> = Vec::new();
+        let mut save_rollback = |target: PathBuf| -> Result<()> {
+            if target.exists() && !target.is_file() {
+                bail!("Cannot restore over a directory: {}", target.display());
+            }
+            let existed = target.is_file();
+            let copy = if existed {
+                let rel = target
+                    .strip_prefix(game_dir)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| PathBuf::from("_unrooted"));
+                let path = rollback_dir.join(&rel);
+                Self::replace_file_atomically(&target, &path)?;
+                Some(path)
+            } else {
+                None
+            };
+            rollback_entries.push(RollbackEntry {
+                target,
+                existed,
+                copy,
+            });
+            Ok(())
+        };
 
-        for rel in &manifest.added_files {
-            let norm = Self::safe_backup_rel(rel)?;
-            // A path that also has a snapshot existed before Kotodama touched it
-            // (older manifests could put it in both lists). Restore it instead of
-            // deleting it.
-            if manifest.modified_files.contains(&norm) {
-                continue;
+        let restore_result = (|| -> Result<()> {
+            // Prepare every rollback copy and validate every added target before
+            // modifying any game file.
+            for rel in &manifest.modified_files {
+                let norm = Self::safe_backup_rel(rel)?;
+                save_rollback(game_dir.join(&norm))?;
             }
-            let target = game_dir.join(&norm);
-            if !target.is_file() {
-                continue;
-            }
-            if fs::remove_file(&target).is_err() {
-                bail!("Failed to remove added file: {rel}");
-            }
-            removed += 1;
-            // Prune empty Kotodama-created subdirectories without touching game root
-            let mut parent = target.parent();
-            while let Some(dir) = parent {
-                if dir == game_dir || !dir.starts_with(game_dir) {
-                    break;
+            for rel in &manifest.added_files {
+                let norm = Self::safe_backup_rel(rel)?;
+                if manifest.modified_files.contains(&norm) {
+                    continue;
                 }
-                let is_empty = fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false);
-                if is_empty {
-                    let _ = fs::remove_dir(dir);
-                    parent = dir.parent();
+                save_rollback(game_dir.join(&norm))?;
+            }
+
+            for rel in &manifest.modified_files {
+                let norm = Self::safe_backup_rel(rel)?;
+                let bak = files_dir.join(&norm);
+                let target = game_dir.join(&norm);
+                Self::replace_file_atomically(&bak, &target)
+                    .with_context(|| format!("Не удалось восстановить файл: {rel}"))?;
+                restored += 1;
+            }
+
+            for rel in &manifest.added_files {
+                let norm = Self::safe_backup_rel(rel)?;
+                // A path that also has a snapshot existed before Kotodama touched it
+                // (older manifests could put it in both lists). Restore it instead of
+                // deleting it.
+                if manifest.modified_files.contains(&norm) {
+                    continue;
+                }
+                let target = game_dir.join(&norm);
+                if !target.is_file() {
+                    continue;
+                }
+                fs::remove_file(&target)
+                    .with_context(|| format!("Не удалось удалить добавленный файл: {rel}"))?;
+                removed += 1;
+                // Prune empty Kotodama-created subdirectories without touching game root
+                let mut parent = target.parent();
+                while let Some(dir) = parent {
+                    if dir == game_dir || !dir.starts_with(game_dir) {
+                        break;
+                    }
+                    let is_empty = fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false);
+                    if is_empty {
+                        let _ = fs::remove_dir(dir);
+                        parent = dir.parent();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        drop(save_rollback);
+
+        if let Err(error) = restore_result {
+            let mut rollback_errors = Vec::new();
+            for entry in rollback_entries.into_iter().rev() {
+                let outcome = if entry.existed {
+                    entry
+                        .copy
+                        .as_deref()
+                        .map(|copy| Self::replace_file_atomically(copy, &entry.target))
+                        .unwrap_or_else(|| Ok(()))
+                } else if entry.target.is_file() {
+                    fs::remove_file(&entry.target).map_err(Into::into)
                 } else {
-                    break;
+                    Ok(())
+                };
+                if let Err(rollback_error) = outcome {
+                    rollback_errors.push(format!("{}: {rollback_error}", entry.target.display()));
                 }
             }
+            let _ = fs::remove_dir_all(&rollback_dir);
+            if rollback_errors.is_empty() {
+                bail!("{error}; изменения в игре отменены");
+            }
+            bail!(
+                "{error}; откат выполнен не полностью: {}",
+                rollback_errors.join("; ")
+            );
         }
+        let _ = fs::remove_dir_all(&rollback_dir);
 
         let mp = Self::manifest_path(project_dir);
         if mp.is_file() {
@@ -970,6 +1095,63 @@ mod tests {
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(&marker, snapshot.metadata().unwrap().len().to_string()).unwrap();
         assert!(BackupManager::snapshot_marker_matches(&proj_dir, "data.json", &snapshot));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_restore_rolls_back_files_already_restored() {
+        let base = std::env::temp_dir().join("kotodama_bak_test_restore_rollback");
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("a.txt"), "translated").unwrap();
+        fs::write(game_dir.join("blocked"), "obstacle file").unwrap();
+        let files_dir = BackupManager::backup_root(&proj_dir).join("files");
+        fs::create_dir_all(files_dir.join("blocked")).unwrap();
+        fs::write(files_dir.join("a.txt"), "original").unwrap();
+        fs::write(files_dir.join("blocked").join("b.txt"), "original b").unwrap();
+        let manifest = BackupManifest {
+            game_dir: game_dir.display().to_string(),
+            created_at: 0,
+            modified_files: vec!["a.txt".into(), "blocked/b.txt".into()],
+            added_files: vec![],
+        };
+        BackupManager::save_manifest(&proj_dir, &manifest).unwrap();
+
+        let error = BackupManager::restore_game(&proj_dir, &game_dir).unwrap_err();
+        assert!(error.to_string().contains("отменены"), "{error}");
+        assert_eq!(fs::read_to_string(game_dir.join("a.txt")).unwrap(), "translated");
+        assert_eq!(
+            fs::read_to_string(game_dir.join("blocked")).unwrap(),
+            "obstacle file"
+        );
+        assert!(BackupManager::manifest_path(&proj_dir).is_file());
+        assert!(files_dir.join("a.txt").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_refuses_manifest_belonging_to_another_game() {
+        let base = std::env::temp_dir().join("kotodama_bak_test_restore_wrong_game");
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        let other_dir = base.join("other");
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(other_dir.join("data.json"), "untouched").unwrap();
+        let manifest = BackupManifest {
+            game_dir: game_dir.display().to_string(),
+            created_at: 0,
+            modified_files: vec![],
+            added_files: vec![],
+        };
+        BackupManager::save_manifest(&proj_dir, &manifest).unwrap();
+
+        let error = BackupManager::restore_game(&proj_dir, &other_dir).unwrap_err();
+        assert!(error.to_string().contains("belongs to"), "{error}");
+        assert_eq!(fs::read_to_string(other_dir.join("data.json")).unwrap(), "untouched");
         let _ = fs::remove_dir_all(&base);
     }
 }

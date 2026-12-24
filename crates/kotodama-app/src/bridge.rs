@@ -763,9 +763,36 @@ pub async fn api_dispatch(
         }
         "queue_get" => {
             match run_blocking_io(|| QueueManager::load(&state.paths.queue_path())) {
-                Ok(q) => json!({ "ok": true, "queue": q }),
+                Ok(q) => json!({
+                    "ok": true,
+                    "queue": q,
+                    "running": state.queue_running.load(Ordering::SeqCst)
+                }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
+        }
+        "queue_run" => {
+            let Some(run_guard) = state.try_begin_run() else {
+                return Ok(mutation_busy_response());
+            };
+            if state
+                .queue_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "busy": true,
+                    "error": "Очередь уже выполняется."
+                }));
+            }
+            state.cancel_flag.store(false, Ordering::SeqCst);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _run_guard = run_guard;
+                crate::queue_runner::run_queue(app_clone).await;
+            });
+            json!({ "ok": true })
         }
         "queue_add" => {
             let path = arg_str(&args, 0).unwrap_or_default();
@@ -790,16 +817,32 @@ pub async fn api_dispatch(
             }
         }
         "queue_remove" => {
+            if state.queue_running.load(Ordering::SeqCst) {
+                return Ok(json!({
+                    "ok": false,
+                    "busy": true,
+                    "error": "Очередь выполняется — дождитесь завершения."
+                }));
+            }
             let path = arg_str(&args, 0).unwrap_or_default();
             match run_blocking_io(|| QueueManager::remove(&state.paths.queue_path(), &path)) {
                 Ok(q) => json!({ "ok": true, "queue": q }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
-        "queue_clear" => match run_blocking_io(|| QueueManager::clear(&state.paths.queue_path())) {
-            Ok(q) => json!({ "ok": true, "queue": q }),
-            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-        },
+        "queue_clear" => {
+            if state.queue_running.load(Ordering::SeqCst) {
+                return Ok(json!({
+                    "ok": false,
+                    "busy": true,
+                    "error": "Очередь выполняется — дождитесь завершения."
+                }));
+            }
+            match run_blocking_io(|| QueueManager::clear(&state.paths.queue_path())) {
+                Ok(q) => json!({ "ok": true, "queue": q }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
         "queue_set_shutdown" => {
             let enabled = arg_bool(&args, 0, false);
             match run_blocking_io(|| QueueManager::set_shutdown(&state.paths.queue_path(), enabled)) {
@@ -936,7 +979,9 @@ pub async fn api_dispatch(
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
                 let _run_guard = run_guard;
-                run_translation_pipeline(app_clone, &temp_state, opts).await;
+                if let Err(error) = run_translation_pipeline(app_clone, &temp_state, opts).await {
+                    tracing::warn!("Translation run failed: {error}");
+                }
             });
             json!({ "ok": true })
         }
@@ -1562,7 +1607,9 @@ pub async fn api_dispatch(
             let temp_state = state.clone_for_task();
             tauri::async_runtime::spawn(async move {
                 let _run_guard = run_guard;
-                run_translation_pipeline(app_clone, &temp_state, opts).await;
+                if let Err(error) = run_translation_pipeline(app_clone, &temp_state, opts).await {
+                    tracing::warn!("Translation run failed: {error}");
+                }
             });
             json!({ "ok": true })
         }
@@ -3323,6 +3370,13 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
     let Some(preset) = presets.into_iter().find(|p| p.id == preset_id) else {
         return json!({ "ok": false, "error": format!("Неизвестный пресет: {preset_id}") });
     };
+    let Some(download_guard) = state.try_begin_download() else {
+        return json!({
+            "ok": false,
+            "busy": true,
+            "error": "Загрузка модели уже выполняется. Дождитесь её завершения."
+        });
+    };
     let gguf_dir = state.paths.models_dir.join("gguf");
     let final_path = gguf_dir.join(&preset.filename);
     let part_path = gguf_dir.join(format!("{}.part", preset.filename));
@@ -3332,6 +3386,7 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
     cancel.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
+        let _download_guard = download_guard;
         let _ = fs::create_dir_all(&gguf_dir);
         let mut existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let client = reqwest::Client::builder()
@@ -3562,11 +3617,19 @@ fn handle_download_local(app: AppHandle, state: &AppState, args: &[Value]) -> Va
 }
 
 fn handle_download_machine(app: AppHandle, state: &AppState) -> Value {
+    let Some(download_guard) = state.try_begin_download() else {
+        return json!({
+            "ok": false,
+            "busy": true,
+            "error": "Загрузка модели уже выполняется. Дождитесь её завершения."
+        });
+    };
     let target_dir = state.paths.models_dir.join("opus-mt-en-ru-onnx");
     let cancel = state.download_cancel_flag.clone();
     cancel.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
+        let _download_guard = download_guard;
         let _ = fs::create_dir_all(&target_dir);
         let client = reqwest::Client::new();
         let specs = opus_mt_onnx_specs();

@@ -81,11 +81,29 @@ impl TranslationMemory {
         if bypass_read || keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare("SELECT dst FROM tm WHERE ns = ?1 AND k = ?2")?;
         let mut hits = Vec::new();
-        for k in keys {
-            if let Ok(dst) = stmt.query_row(params![ns, k], |row| row.get::<_, String>(0)) {
-                hits.push((k.clone(), dst));
+        // SQLite has a finite number of bound parameters. Query in chunks so a
+        // 10 000-line project is a handful of set lookups instead of 10 000
+        // individual SELECTs, without ever exceeding SQLite's variable limit.
+        const CHUNK: usize = 500;
+        for chunk in keys.chunks(CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT k, dst FROM tm WHERE ns = ?1 AND k IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            params.push(&ns);
+            for key in chunk {
+                params.push(key);
+            }
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                hits.push(row?);
             }
         }
         Ok(hits)
@@ -309,5 +327,36 @@ mod tests {
         assert_eq!(tm.search("_", "all", 10, 0).unwrap().len(), 0);
         assert_eq!(tm.update_entry("renpy", "k1", "Здравствуй").unwrap(), 1);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn get_many_handles_many_keys_and_missing_entries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kotodama_tm_bulk_{}_{}.db",
+            std::process::id(),
+            time_placeholder()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let mut tm = TranslationMemory::open(&tmp).unwrap();
+        let entries: Vec<(String, String, String)> = (0..1201)
+            .map(|i| (format!("key-{i}"), format!("src {i}"), format!("dst {i}")))
+            .collect();
+        tm.put_many("renpy", &entries).unwrap();
+
+        let mut keys: Vec<String> = (0..1201).map(|i| format!("key-{i}")).collect();
+        keys.push("missing-key".into());
+        let hits = tm.get_many("renpy", &keys, false).unwrap();
+        assert_eq!(hits.len(), 1201);
+        assert!(hits.iter().any(|(key, dst)| key == "key-1200" && dst == "dst 1200"));
+        assert!(!hits.iter().any(|(key, _)| key == "missing-key"));
+        assert!(tm.get_many("other-ns", &keys, false).unwrap().is_empty());
+        let _ = fs::remove_file(&tmp);
+    }
+
+    fn time_placeholder() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
     }
 }
