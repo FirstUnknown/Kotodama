@@ -527,6 +527,7 @@ async function runUpdateInstall() {
 /* ---------------- навигация ---------------- */
 
 function showPage(name) {
+  let pendingLoad = null;
   // В Kotodama Studio можно оставаться на главном экране и во время работы
   if (S.running && name === "main" && !S.inRun && !S.inQueue && !S.busy) {
     S.running = false;
@@ -565,12 +566,13 @@ function showPage(name) {
   if (name === "games") loadLibrary(false);
   if (name === "settings") renderLibFolders();
   if (name === "queue") loadQueue();
-  if (name === "glossary") loadGlossary();
+  if (name === "glossary") pendingLoad = loadGlossary();
   if (name === "fonts") loadFonts();
   if (name === "live") startLivePolling(); else stopLivePolling();
   $(".content").scrollTop = 0;
   const studioLeft = $(".studio-pane-left");
   if (studioLeft && name === "main") studioLeft.scrollTop = 0;
+  return pendingLoad;
 }
 
 function bindUi() {
@@ -7419,6 +7421,10 @@ function openCommandPalette() {
   modal.classList.remove("hidden");
   inp.value = "";
   setTimeout(() => { inp.focus(); inp.select(); }, 20);
+  listEl.setAttribute("role", "listbox");
+  listEl.setAttribute("aria-label", "Результаты поиска");
+  inp.setAttribute("aria-controls", "cmdPaletteList");
+  inp.setAttribute("aria-expanded", "true");
 
   const actions = [
     { kind: "Команда", label: "Сканер лора и имён персонажей", run: () => { modal.classList.add("hidden"); openLoreScanner(); } },
@@ -7428,6 +7434,27 @@ function openCommandPalette() {
     { kind: "Команда", label: "Обзор Памяти переводов (TM)", run: () => { modal.classList.add("hidden"); openTmManager(); } },
     { kind: "Команда", label: "Открыть Настройки", run: () => { modal.classList.add("hidden"); showPage("settings"); } },
   ];
+
+  let visibleItems = [];
+  let activeIdx = 0;
+
+  const setActive = (idx) => {
+    if (!visibleItems.length) {
+      activeIdx = -1;
+      inp.removeAttribute("aria-activedescendant");
+      return;
+    }
+    activeIdx = Math.max(0, Math.min(visibleItems.length - 1, idx));
+    const buttons = listEl.querySelectorAll(".cmd-item");
+    buttons.forEach((b, i) => {
+      const on = i === activeIdx;
+      b.setAttribute("aria-selected", on ? "true" : "false");
+      b.style.background = on ? "rgba(255,255,255,0.08)" : "";
+    });
+    inp.setAttribute("aria-activedescendant", "cmdPaletteItem" + activeIdx);
+    const activeButton = buttons[activeIdx];
+    if (activeButton) activeButton.scrollIntoView({ block: "nearest" });
+  };
 
   const renderCmd = (q) => {
     const query = (q || "").trim().toLowerCase();
@@ -7462,19 +7489,55 @@ function openCommandPalette() {
       }
     }
 
-    const shown = items.slice(0, 18);
-    listEl.innerHTML = shown.length
-      ? shown.map((it, idx) => `<button type="button" class="btn ghost cmd-item" data-cidx="${idx}" style="justify-content:space-between; text-align:left; width:100%;">
+    if (query && Array.isArray(allGlossaryTerms)) {
+      let glossHits = 0;
+      for (const term of allGlossaryTerms) {
+        if (glossHits >= 8) break;
+        const hay = `${term.source || ""} ${term.target || ""} ${term.category || ""}`.toLowerCase();
+        if (!hay.includes(query)) continue;
+        glossHits++;
+        items.push({
+          kind: "Глоссарий",
+          label: `${term.source || ""} → ${term.target || ""}`,
+          run: async () => {
+            modal.classList.add("hidden");
+            await showPage("glossary");
+            const glSearch = $("#glSearch");
+            if (glSearch) {
+              glSearch.value = query;
+              glSearch.dispatchEvent(new Event("input"));
+            }
+          },
+        });
+      }
+    }
+
+    visibleItems = items.slice(0, 18);
+    listEl.innerHTML = visibleItems.length
+      ? visibleItems.map((it, idx) => `<button type="button" role="option" aria-selected="${idx === 0}" class="btn ghost cmd-item" id="cmdPaletteItem${idx}" data-cidx="${idx}" style="justify-content:space-between; text-align:left; width:100%;">
           <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(it.label)}</span>
           <span class="chip">${esc(it.kind)}</span>
         </button>`).join("")
       : `<div class="muted small" style="padding:14px; text-align:center;">Ничего не найдено</div>`;
 
     listEl.querySelectorAll(".cmd-item").forEach((b) => {
-      b.onclick = () => shown[+b.dataset.cidx].run();
+      b.onclick = () => visibleItems[+b.dataset.cidx].run();
     });
+    setActive(0);
   };
 
-  renderCmd("");
   inp.oninput = () => renderCmd(inp.value);
+  inp.onkeydown = (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActive(activeIdx + 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActive(activeIdx - 1);
+    } else if (event.key === "Enter" && visibleItems[activeIdx]) {
+      event.preventDefault();
+      visibleItems[activeIdx].run();
+    }
+  };
+  renderCmd("");
 }
