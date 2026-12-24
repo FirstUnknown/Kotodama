@@ -3422,6 +3422,22 @@ mod tests {
     }
 
     #[test]
+    fn prepared_glossary_prompt_matches_direct_filter() {
+        let glossary = vec![
+            ("Campus".to_string(), "Кампус".to_string()),
+            ("Secret".to_string(), "Тайна".to_string()),
+        ];
+        let matcher = GlossaryMatcher::new(&glossary);
+        let sources = vec!["I am at Campus.".to_string()];
+        let chars = vec![("Beatrice".to_string(), "female".to_string())];
+        let direct = sys_for_batch_ctx("BASE", &glossary, &sources, &chars);
+        let prepared = sys_for_batch_prepared("BASE", &matcher, &sources, &chars);
+        assert_eq!(direct, prepared);
+        assert!(prepared.contains("Кампус"));
+        assert!(!prepared.contains("Тайна"));
+    }
+
+    #[test]
     fn params_sig_tracks_relevant_settings_and_skips_manual_and_ui_properly() {
         let genders = HashMap::from([
             ("Beatrice".into(), "f".into()),

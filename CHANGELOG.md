@@ -27,7 +27,7 @@
 
 ### Тесты
 
-- **151 unit-тест** (было 149): добавлены `prev_context_entries_matches_full_slice_context` и `list_project_stats_counts_translated_entries`.
+- **152 unit-теста** (было 149): добавлены `prev_context_entries_matches_full_slice_context`, `list_project_stats_counts_translated_entries`, `prepared_glossary_prompt_matches_direct_filter`.
 
 ## 5.1.5 — 2026-12-24
 
