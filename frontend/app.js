@@ -973,11 +973,20 @@ function bindUi() {
 
   // живой перевод
   $("#livePower").addEventListener("click", async () => {
+    const btn = $("#livePower");
+    if (btn.disabled) return;
+    btn.disabled = true;
     const on = S.liveSt && S.liveSt.running;
-    const r = on ? await api().overlay_stop() : await api().overlay_start();
-    if (!r.ok) return toast(r.error, true);
-    $("#liveSub").textContent = on ? "Выключаю…" : "Запускаю…";
-    setTimeout(refreshLive, 900);
+    try {
+      const r = on ? await api().overlay_stop() : await api().overlay_start();
+      if (!r || !r.ok) return toast((r && r.error) || "Не удалось изменить состояние живого перевода", true);
+      $("#liveSub").textContent = on ? "Выключаю…" : "Запускаю…";
+      setTimeout(refreshLive, 900);
+    } catch (err) {
+      toast("Не удалось изменить состояние живого перевода: " + err, true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $$("[data-live]").forEach((b) => b.addEventListener("click", async () => {
     const cmd = b.dataset.live;
@@ -989,9 +998,18 @@ function bindUi() {
     refreshLive();
   }));
   $$("#liveMode button").forEach((b) => b.addEventListener("click", async () => {
-    await api().overlay_settings({ live_mode: b.dataset.mode });
-    if (S.liveSt && S.liveSt.settings) S.liveSt.settings.live_mode = b.dataset.mode;
-    renderLiveSettings();
+    if (b.disabled) return;
+    b.disabled = true;
+    try {
+      const r = await api().overlay_settings({ live_mode: b.dataset.mode });
+      if (!r || !r.ok) return toast((r && r.error) || "Не удалось сохранить режим живого перевода", true);
+      if (S.liveSt && S.liveSt.settings) S.liveSt.settings.live_mode = b.dataset.mode;
+      renderLiveSettings();
+    } catch (err) {
+      toast("Не удалось сохранить режим живого перевода: " + err, true);
+    } finally {
+      b.disabled = false;
+    }
   }));
   const liveRange = (id, key) => {
     const input = $(id);
@@ -1017,8 +1035,21 @@ function bindUi() {
   liveRange("#liveScale", "live_font_scale");
   liveRange("#liveOpacity", "live_opacity");
   $("#liveDeep").addEventListener("change", async (e) => {
-    await api().overlay_settings({ live_deep: e.target.checked });
-    if (S.liveSt && S.liveSt.settings) S.liveSt.settings.live_deep = e.target.checked;
+    const desired = e.target.checked;
+    e.target.disabled = true;
+    try {
+      const r = await api().overlay_settings({ live_deep: desired });
+      if (!r || !r.ok) {
+        e.target.checked = !desired;
+        return toast((r && r.error) || "Не удалось сохранить режим Live", true);
+      }
+      if (S.liveSt && S.liveSt.settings) S.liveSt.settings.live_deep = desired;
+    } catch (err) {
+      e.target.checked = !desired;
+      toast("Не удалось сохранить режим Live: " + err, true);
+    } finally {
+      e.target.disabled = false;
+    }
   });
   $("#liveAutostart").addEventListener("change", async (e) => {
     const r = await api().overlay_autostart(e.target.checked);
@@ -1041,13 +1072,32 @@ function bindUi() {
     if (el) el.addEventListener("input", () => { S.liveHotkeysDirty = true; });
   });
   $("#liveOcrInstall").addEventListener("click", async () => {
-    const r = await api().overlay_install_ocr();
-    toast(r.ok ? "Идёт установка в окне PowerShell — дождитесь «Готово» и нажмите «Проверить снова»" : r.error, !r.ok);
+    const btn = $("#liveOcrInstall");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const r = await api().overlay_install_ocr();
+      toast(r && r.ok ? "Идёт установка в окне PowerShell — дождитесь «Готово» и нажмите «Проверить снова»" : ((r && r.error) || "Не удалось запустить установку OCR"), !r || !r.ok);
+    } catch (err) {
+      toast("Не удалось запустить установку OCR: " + err, true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("#liveOcrRetry").addEventListener("click", async () => {
+    const btn = $("#liveOcrRetry");
+    if (btn.disabled) return;
+    btn.disabled = true;
     $("#liveOcrText").textContent = "Перезапускаю живой перевод…";
-    await api().overlay_restart();
-    setTimeout(refreshLive, 2500);
+    try {
+      const r = await api().overlay_restart();
+      if (!r || !r.ok) toast((r && r.error) || "Не удалось перезапустить живой перевод", true);
+      else setTimeout(refreshLive, 2500);
+    } catch (err) {
+      toast("Не удалось перезапустить живой перевод: " + err, true);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // архив-русификатор
@@ -2115,16 +2165,27 @@ async function openStartActionModal() {
   listEl.innerHTML = `<div class="muted small" style="padding:12px 4px;">Проверка состояния проекта и параметров…</div>`;
   modal.classList.remove("hidden");
 
-  const pvRaw = await api().refresh_preview(buildBaseRunOpts()).catch(() => null);
-  const pv = (pvRaw && pvRaw.ok) ? pvRaw : {
-    has_project: !!(S.game && S.game.russified),
-    total: (S.game && S.game.total) || 0,
-    translated: (S.game && S.game.russified) ? ((S.game && S.game.total) || 0) : 0,
-    pending_only: 0,
-    stale_changed: 0,
-    stale_dialogue_choice: 0,
-    manual_preserved: 0,
-  };
+  const pvRaw = await api().refresh_preview(buildBaseRunOpts())
+    .catch((err) => ({ ok: false, error: String(err) }));
+  if (!pvRaw || !pvRaw.ok) {
+    if (titleEl) titleEl.textContent = "Не удалось проверить проект";
+    if (statsEl) statsEl.classList.add("hidden");
+    listEl.innerHTML = `
+      <div class="muted small" style="padding:12px 4px;line-height:1.5;">
+        Не удалось проверить состояние проекта: ${esc((pvRaw && pvRaw.error) || "неизвестная ошибка")}.<br>
+        Действия не показаны, чтобы не запускать перевод по устаревшим данным.
+      </div>
+      <div class="row gap" style="padding:8px 4px 4px;">
+        <button type="button" class="btn primary" id="startActionRetryBtn">Повторить проверку</button>
+        <button type="button" class="btn ghost" id="startActionCloseBtn">Закрыть</button>
+      </div>`;
+    const retryBtn = $("#startActionRetryBtn");
+    if (retryBtn) retryBtn.addEventListener("click", () => openStartActionModal());
+    const closeBtn = $("#startActionCloseBtn");
+    if (closeBtn) closeBtn.addEventListener("click", () => modal.classList.add("hidden"));
+    return;
+  }
+  const pv = pvRaw;
 
   if (statsEl && pv.has_project) {
     statsEl.classList.remove("hidden");
@@ -3784,6 +3845,8 @@ async function refreshLive() {
   }
 }
 
+let liveFeedHtmlCache = null;
+
 async function refreshLiveNow() {
   const st = await api().overlay_status();
   if (!st) return;
@@ -3878,8 +3941,12 @@ async function refreshLiveNow() {
   }
   renderLiveSettings();
   const feed = (st.recent || []);
-  $("#liveFeed").innerHTML = feed.length ? feed.map((r) => `<div class="feed-item"><div class="src">${esc(r.src)}</div>${esc(r.tr)}</div>`).join("")
+  const feedHtml = feed.length ? feed.map((r) => `<div class="feed-item"><div class="src">${esc(r.src)}</div>${esc(r.tr)}</div>`).join("")
     : '<span class="muted small">Здесь появятся переведённые фразы.</span>';
+  if (feedHtml !== liveFeedHtmlCache) {
+    liveFeedHtmlCache = feedHtml;
+    $("#liveFeed").innerHTML = feedHtml;
+  }
 }
 
 function fmtMs(ms) {
@@ -5907,14 +5974,24 @@ async function selectEditorRow(origIdx) {
     let ctxHtml = "";
     if (origIdx > 0) {
       const prev = S.editor.strings[origIdx - 1];
-      ctxHtml += `<div class="context-snippet" style="cursor:pointer;" onclick="selectEditorRow(${origIdx - 1})"><b>${esc(prev.id)} [${esc(prev.speaker)}]:</b> ${esc(prev.source)}<div class="muted small" style="margin-top:2px;">${esc(prev.translation || "—")}</div></div>`;
+      ctxHtml += `<div class="context-snippet" role="button" tabindex="0" data-context-idx="${origIdx - 1}" style="cursor:pointer;"><b>${esc(prev.id)} [${esc(prev.speaker)}]:</b> ${esc(prev.source)}<div class="muted small" style="margin-top:2px;">${esc(prev.translation || "—")}</div></div>`;
     }
     ctxHtml += `<div class="context-snippet current"><b>${esc(item.id)} [${esc(item.speaker)}]:</b> ${esc(item.source)}</div>`;
     if (origIdx < S.editor.strings.length - 1) {
       const next = S.editor.strings[origIdx + 1];
-      ctxHtml += `<div class="context-snippet" style="cursor:pointer;" onclick="selectEditorRow(${origIdx + 1})"><b>${esc(next.id)} [${esc(next.speaker)}]:</b> ${esc(next.source)}<div class="muted small" style="margin-top:2px;">${esc(next.translation || "—")}</div></div>`;
+      ctxHtml += `<div class="context-snippet" role="button" tabindex="0" data-context-idx="${origIdx + 1}" style="cursor:pointer;"><b>${esc(next.id)} [${esc(next.speaker)}]:</b> ${esc(next.source)}<div class="muted small" style="margin-top:2px;">${esc(next.translation || "—")}</div></div>`;
     }
     contextList.innerHTML = ctxHtml;
+    contextList.querySelectorAll("[data-context-idx]").forEach((el) => {
+      const contextIdx = Number(el.dataset.contextIdx);
+      el.addEventListener("click", () => selectEditorRow(contextIdx));
+      el.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          selectEditorRow(contextIdx);
+        }
+      });
+    });
   }
 
   // AI Suggestions

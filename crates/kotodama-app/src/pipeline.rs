@@ -88,6 +88,20 @@ fn sys_for_batch_ctx(
     append_glossary_with_characters(base, &rel, char_genders)
 }
 
+fn sys_for_batch_prepared(
+    base: &str,
+    matcher: &GlossaryMatcher,
+    sources: &[String],
+    char_genders: &[(String, String)],
+) -> String {
+    if (matcher.is_empty() && char_genders.is_empty()) || sources.is_empty() {
+        return base.to_string();
+    }
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let rel = matcher.filter_relevant(&refs);
+    append_glossary_with_characters(base, &rel, char_genders)
+}
+
 fn norm_proj_gender(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "m" | "male" => "m".into(),
@@ -1681,6 +1695,7 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
             sys_prompt,
             glossary,
         } => {
+            let glossary_matcher = GlossaryMatcher::new(&glossary);
             let settings_parallel = state
                 .settings
                 .lock()
@@ -1760,7 +1775,12 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                 let batch_sources: Vec<String> =
                     batch_items.iter().map(|it| it.text.clone()).collect();
                 let batch_chars = collect_batch_char_genders(&batch_items, &char_genders_arc);
-                let sys_c = sys_for_batch_ctx(&sys_prompt, &glossary, &batch_sources, &batch_chars);
+                let sys_c = sys_for_batch_prepared(
+                    &sys_prompt,
+                    &glossary_matcher,
+                    &batch_sources,
+                    &batch_chars,
+                );
                 let client = state.llm_client.clone();
                 let ep_c = ep.clone();
                 let cancel_c = state.cancel_flag.clone();

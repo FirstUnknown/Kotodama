@@ -122,6 +122,10 @@ impl GlossaryMatcher {
         Self { terms }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
     /// Return only glossary entries whose source term appears with word
     /// boundaries inside `texts`, capping the result at 60 terms.
     pub fn filter_relevant(&self, texts: &[&str]) -> Vec<(String, String)> {
