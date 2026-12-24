@@ -25,6 +25,11 @@
 - `refresh_preview` при ошибке больше не подменяет данные догадкой из `S.game`: показываются причина, «Повторить проверку» и «Закрыть».
 - Live: `livePower`/`liveMode`/`liveDeep`/`liveOcrInstall`/`liveOcrRetry` проверяют `ok`, откатывают чекбокс и блокируются на время запроса; ошибки показываются toast'ом.
 
+### Безопасность
+
+- Feature `devtools` Tauri удалён из сборки (код его не использовал).
+- Три inline `onclick` заменены обработчиками по id; CSP больше не разрешает `script-src-attr 'unsafe-inline'`.
+
 ### Тесты
 
 - **152 unit-теста** (было 149): добавлены `prev_context_entries_matches_full_slice_context`, `list_project_stats_counts_translated_entries`, `prepared_glossary_prompt_matches_direct_filter`.

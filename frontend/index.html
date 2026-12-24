@@ -519,7 +519,7 @@
           <section class="quiet-recent" aria-label="Последние строки">
             <div class="quiet-recent-head">
               <span class="studio-card-title">Последние строки</span>
-              <button class="link" type="button" onclick="showPage('editor')">Все строки →</button>
+              <button class="link" type="button" id="studioAllStringsLink">Все строки →</button>
             </div>
 
           <div class="studio-table-head">
@@ -1104,7 +1104,7 @@
         <span class="i queue-empty-icon" data-icon="layers"></span>
         <h3>Очередь задач пуста</h3>
         <p class="muted">Выберите игру в «Моих играх» и нажмите «＋ В очередь» в spotlight выбранной игры.</p>
-        <button class="btn" type="button" onclick="showPage('games')">Перейти в Мои игры</button>
+        <button class="btn" type="button" id="queueGoGamesBtn">Перейти в Мои игры</button>
       </div>
 
       <div class="queue-list" id="queueList"></div>
@@ -1203,7 +1203,7 @@
             <b>Выбранная игра:</b>
             <div class="mono small" id="fontGameTitle" style="margin-top: 4px; color: var(--accent); font-weight: 600;">Выберите игру во вкладке «Мои игры»</div>
           </div>
-          <button class="btn" onclick="showPage('games')">Выбрать другую игру</button>
+          <button class="btn" id="fontGoGamesBtn" type="button">Выбрать другую игру</button>
         </div>
       </div>
 

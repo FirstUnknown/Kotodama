@@ -579,6 +579,12 @@ function bindUi() {
   $$(".nav-item").forEach((b) => b.addEventListener("click", () => showPage(b.dataset.page)));
   const railLogo = $("#studioRailLogo");
   if (railLogo) railLogo.addEventListener("click", () => showPage("main"));
+  const studioAllStringsLink = $("#studioAllStringsLink");
+  if (studioAllStringsLink) studioAllStringsLink.addEventListener("click", () => showPage("editor"));
+  const queueGoGamesBtn = $("#queueGoGamesBtn");
+  if (queueGoGamesBtn) queueGoGamesBtn.addEventListener("click", () => showPage("games"));
+  const fontGoGamesBtn = $("#fontGoGamesBtn");
+  if (fontGoGamesBtn) fontGoGamesBtn.addEventListener("click", () => showPage("games"));
   const searchBtn = $("#studioSearchBtn");
   if (searchBtn) {
     searchBtn.addEventListener("click", () => {
