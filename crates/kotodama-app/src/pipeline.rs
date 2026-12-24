@@ -677,12 +677,16 @@ async fn translate_lines_with_backend(
     backend: &mut TranslationBackend,
     items: &[TranslationInputItem],
     char_genders: &HashMap<String, String>,
+    glossary_matcher: Option<&GlossaryMatcher>,
 ) -> Result<Vec<Option<String>>> {
     match backend {
         TranslationBackend::Llm { ep, sys_prompt, glossary } => {
             let sources: Vec<String> = items.iter().map(|it| it.text.clone()).collect();
             let batch_chars = collect_batch_char_genders(items, char_genders);
-            let sys = sys_for_batch_ctx(sys_prompt, glossary, &sources, &batch_chars);
+            let sys = match glossary_matcher {
+                Some(matcher) => sys_for_batch_prepared(sys_prompt, matcher, &sources, &batch_chars),
+                None => sys_for_batch_ctx(sys_prompt, glossary, &sources, &batch_chars),
+            };
             state
                 .llm_client
                 .translate_batch_with_context(ep, &sys, items, 2, Some(&state.cancel_flag), None)
@@ -761,6 +765,7 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
         .collect();
 
     emit(&app, json!({ "type": "preview_status", "message": "Подготовка переводчика..." }));
+    let mut preview_glossary_matcher = None;
     let mut backend = if mode == "machine" {
         TranslationBackend::Machine(run_blocking_io(|| {
             OpusMtTranslator::load(&state.paths.models_dir, &state.paths.resources_dir)
@@ -769,6 +774,7 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
         let ep = resolve_llm_endpoint(state, &opts).await?;
         let glossary_pairs = Arc::new(run_blocking_io(|| load_glossary_pairs(&state.paths, None)));
         let sys_prompt = build_translation_system_prompt(&styles, state.age_rating(), &[]);
+        preview_glossary_matcher = Some(GlossaryMatcher::new(&glossary_pairs));
         TranslationBackend::Llm {
             ep,
             sys_prompt,
@@ -817,8 +823,14 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
                 "message": format!("Перевод пробных строк ({}/{})...", chunk_idx, sample_items.len())
             }),
         );
-        let mut translated =
-            translate_lines_with_backend(state, &mut backend, &sample_items[chunk_idx..end], &char_genders).await?;
+        let mut translated = translate_lines_with_backend(
+            state,
+            &mut backend,
+            &sample_items[chunk_idx..end],
+            &char_genders,
+            preview_glossary_matcher.as_ref(),
+        )
+        .await?;
         for (i, tr_opt) in translated.iter_mut().enumerate() {
             let entry = &sample_with_idx[chunk_idx + i].1;
             let item = &sample_items[chunk_idx + i];
@@ -837,12 +849,13 @@ pub async fn run_preview(app: AppHandle, state: &AppState, opts: Value) -> Resul
                 } = backend
             {
                 let item_chars = collect_batch_char_genders(std::slice::from_ref(item), &char_genders);
-                let single_sys = sys_for_batch_ctx(
-                    sys_prompt,
-                    glossary,
-                    std::slice::from_ref(&entry.source),
-                    &item_chars,
-                );
+                let single_sources = std::slice::from_ref(&entry.source);
+                let single_sys = match preview_glossary_matcher.as_ref() {
+                    Some(matcher) => {
+                        sys_for_batch_prepared(sys_prompt, matcher, single_sources, &item_chars)
+                    }
+                    None => sys_for_batch_ctx(sys_prompt, glossary, single_sources, &item_chars),
+                };
                 if let Ok(single) = state
                     .llm_client
                     .translate_single_with_context(
@@ -2026,7 +2039,15 @@ async fn run_translation_inner(app: AppHandle, state: &AppState, opts: Value) ->
                     .map(|&i| TranslationInputItem::plain(prepare_payload(&project.entries[i].source, &rpg_speaker_map)))
                     .collect();
 
-                match translate_lines_with_backend(state, &mut mt_backend, &batch_items, &empty_rpg).await {
+                match translate_lines_with_backend(
+                    state,
+                    &mut mt_backend,
+                    &batch_items,
+                    &empty_rpg,
+                    None,
+                )
+                .await
+                {
                     Ok(results) => {
                         let (mut stream_rows, missed) = apply_checked_results(
                             &mut project,

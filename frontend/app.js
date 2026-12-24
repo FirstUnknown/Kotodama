@@ -7437,6 +7437,18 @@ function openCommandPalette() {
 
   let visibleItems = [];
   let activeIdx = 0;
+  const paletteGlossary = [];
+  const addGlossaryTerms = (terms) => {
+    const seen = new Set(paletteGlossary.map((t) => `${t.source}\u0000${t.target}`));
+    for (const term of terms || []) {
+      const key = `${term.source}\u0000${term.target}`;
+      if (term.source && !seen.has(key)) {
+        seen.add(key);
+        paletteGlossary.push(term);
+      }
+    }
+  };
+  addGlossaryTerms(Array.isArray(allGlossaryTerms) ? allGlossaryTerms : []);
 
   const setActive = (idx) => {
     if (!visibleItems.length) {
@@ -7489,9 +7501,9 @@ function openCommandPalette() {
       }
     }
 
-    if (query && Array.isArray(allGlossaryTerms)) {
+    if (query && paletteGlossary.length) {
       let glossHits = 0;
-      for (const term of allGlossaryTerms) {
+      for (const term of paletteGlossary) {
         if (glossHits >= 8) break;
         const hay = `${term.source || ""} ${term.target || ""} ${term.category || ""}`.toLowerCase();
         if (!hay.includes(query)) continue;
@@ -7539,5 +7551,10 @@ function openCommandPalette() {
       visibleItems[activeIdx].run();
     }
   };
+  api().glossary_list().then((r) => {
+    if (!r || !r.ok) return;
+    addGlossaryTerms(Array.isArray(r.terms) ? r.terms : []);
+    if (!modal.classList.contains("hidden")) renderCmd(inp.value);
+  }).catch(() => {});
   renderCmd("");
 }
